@@ -83,6 +83,11 @@ import {
   type DriveQuotaInfo,
 } from './lib/googleDrive';
 import {
+  mergeCloudIndexEntries,
+  mirrorExistingPrimaryEntry,
+  uploadWithMirrorBackup,
+} from './lib/mirrorBackup';
+import {
   listLocalFolderFiles,
   pickLocalFolder,
   writeFileToLocalFolder,
@@ -346,24 +351,103 @@ export default function App() {
     return { token: rt.token, folderId };
   };
 
-  const recordIndexEntry = (slot: DriveAccountSlot, file: DriveFileItem, sha256: string, version = 1) => {
-    const entry: CloudFileIndexEntry = {
-      id: `idx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      driveFileId: file.id,
-      accountSlot: slot,
-      accountEmail: driveSlots[slot].email || `Account ${slot}`,
-      fileName: file.name,
-      category: classifyAssetCategory(file.name),
-      mimeType: file.mimeType,
-      sizeBytes: file.sizeBytes,
-      sha256,
-      version,
-      uploadStatus: 'completed',
-      createdAt: new Date().toISOString(),
-      lastVerifiedAt: new Date().toISOString(),
-      webViewLink: file.webViewLink,
-    };
-    setCloudFileIndex((prev) => [entry, ...prev].slice(0, 250));
+  const getConnectedDriveSlots = (): DriveAccountSlot[] =>
+    (['A', 'B'] as DriveAccountSlot[]).filter((s) => Boolean(driveSlots[s].token));
+
+  const getAccountEmailMap = (): Partial<Record<DriveAccountSlot, string>> => ({
+    A: driveSlots.A.email || 'Account A',
+    B: driveSlots.B.email || 'Account B',
+  });
+
+  const uploadArtifactWithStrategy = async (params: {
+    primarySlot: DriveAccountSlot;
+    filename: string;
+    data: Blob | Uint8Array;
+    mimeType: string;
+    sha256Hint?: string;
+    existingIndex?: CloudFileIndexEntry[];
+    onProgress?: (slot: DriveAccountSlot, uploaded: number, total: number) => void;
+  }) => {
+    const connectedSlots = getConnectedDriveSlots();
+    const res = await uploadWithMirrorBackup({
+      strategy,
+      primarySlot: params.primarySlot,
+      connectedSlots,
+      accountEmails: getAccountEmailMap(),
+      existingIndex: params.existingIndex ?? cloudFileIndex,
+      filename: params.filename,
+      data: params.data,
+      mimeType: params.mimeType,
+      sha256Hint: params.sha256Hint,
+      uploadFn: async (slot, fname, data, mimeType) => {
+        const { token, folderId } = await ensureSlotFolder(slot);
+        const uploaded = await uploadBinaryResumableToDrive({
+          token,
+          folderId,
+          filename: fname,
+          data,
+          mimeType,
+          onProgress: params.onProgress
+            ? (up, total) => params.onProgress?.(slot, up, total)
+            : undefined,
+        });
+        return { file: uploaded.file, sha256: uploaded.sha256 };
+      },
+    });
+    const toMerge = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
+    setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, toMerge));
+    return res;
+  };
+
+  const handleRetryMirrorBackup = async (entry: CloudFileIndexEntry) => {
+    const primarySlot = entry.primaryAccountSlot ?? entry.accountSlot;
+    const connectedSlots = getConnectedDriveSlots();
+    const backupSlot = connectedSlots.find((s) => s !== primarySlot);
+    if (!backupSlot) {
+      patchSlot(primarySlot, {
+        notice: `Connect Google Account ${primarySlot === 'A' ? 'B' : 'A'} to create a mirror backup.`,
+      });
+      showToast(`Connect Account ${primarySlot === 'A' ? 'B' : 'A'} to mirror`);
+      return;
+    }
+
+    patchSlot(backupSlot, { busy: true, error: null });
+    try {
+      const res = await mirrorExistingPrimaryEntry({
+        primaryEntry: entry,
+        connectedSlots,
+        accountEmails: getAccountEmailMap(),
+        existingIndex: cloudFileIndex,
+        downloadFn: async (slot, driveFileId) => {
+          const { token } = await ensureSlotFolder(slot);
+          return downloadDriveBinaryFile(token, driveFileId);
+        },
+        uploadFn: async (slot, fname, data, mimeType) => {
+          const { token, folderId } = await ensureSlotFolder(slot);
+          const uploaded = await uploadBinaryResumableToDrive({
+            token,
+            folderId,
+            filename: fname,
+            data,
+            mimeType,
+          });
+          return { file: uploaded.file, sha256: uploaded.sha256 };
+        },
+      });
+      const toMerge = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
+      setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, toMerge));
+      if (res.backupStatus === 'completed') {
+        await refreshDriveSlot(backupSlot);
+        patchSlot(backupSlot, { notice: res.message });
+        appendAudit('storage', `Mirror backup verified: ${entry.fileName} (${primarySlot} -> ${backupSlot})`);
+      } else {
+        patchSlot(primarySlot, { error: res.message });
+        appendAudit('storage', `Mirror retry failed for ${entry.fileName}: ${res.primaryEntry.backupError || ''}`, 'warn');
+      }
+      showToast(res.backupStatus === 'completed' ? `Mirrored to Account ${backupSlot}` : 'Mirror backup failed');
+    } finally {
+      patchSlot(backupSlot, { busy: false });
+    }
   };
 
   const handleUploadBinaryFile = async (file: File, manualSlot?: DriveAccountSlot) => {
@@ -392,34 +476,57 @@ export default function App() {
 
     const buf = await file.arrayBuffer();
     const sha256 = await computeSha256Hex(buf);
-    const dup = findDuplicateBySha256(cloudFileIndex, sha256, chosenSlot);
-    if (dup) {
-      patchSlot(chosenSlot, {
-        notice: `Duplicate skipped — "${file.name}" matches existing "${dup.fileName}" (SHA-256 verified).`,
-      });
-      appendAudit('storage', `Duplicate skipped: ${file.name} matched ${dup.fileName} on Account ${chosenSlot}`);
-      showToast(`Already uploaded on Account ${chosenSlot}`);
-      return;
+    if (strategy !== 'mirror-backup') {
+      const dup = findDuplicateBySha256(cloudFileIndex, sha256, chosenSlot);
+      if (dup) {
+        patchSlot(chosenSlot, {
+          notice: `Duplicate skipped — "${file.name}" matches existing "${dup.fileName}" (SHA-256 verified).`,
+        });
+        appendAudit('storage', `Duplicate skipped: ${file.name} matched ${dup.fileName} on Account ${chosenSlot}`);
+        showToast(`Already uploaded on Account ${chosenSlot}`);
+        return;
+      }
     }
 
     patchSlot(chosenSlot, { busy: true, error: null });
     setUploadProgress({ fileName: file.name, uploaded: 0, total: file.size });
     try {
-      const { token, folderId } = await ensureSlotFolder(chosenSlot);
-      const res = await uploadBinaryResumableToDrive({
-        token,
-        folderId,
+      const res = await uploadArtifactWithStrategy({
+        primarySlot: chosenSlot,
         filename: file.name,
         data: file,
-        onProgress: (uploaded, total) => setUploadProgress({ fileName: file.name, uploaded, total }),
+        mimeType: file.type || 'application/octet-stream',
+        sha256Hint: sha256,
+        onProgress: (slot, uploaded, total) =>
+          setUploadProgress({
+            fileName: slot === chosenSlot ? file.name : `${file.name} (mirror -> ${slot})`,
+            uploaded,
+            total,
+          }),
       });
-      recordIndexEntry(chosenSlot, res.file, res.sha256);
-      await refreshDriveSlot(chosenSlot, token);
-      patchSlot(chosenSlot, {
-        notice: `Uploaded "${res.file.name}" (${formatGbFromBytes(res.file.sizeBytes)}) to Account ${chosenSlot}. SHA-256: ${res.sha256.slice(0, 12)}…`,
-      });
-      appendAudit('storage', `${res.file.name} → Account ${chosenSlot} (${res.sha256.slice(0, 12)})`);
-      showToast(`Uploaded to Account ${chosenSlot}`);
+      await refreshDriveSlot(chosenSlot);
+      if (res.backupEntry && !res.backupReused) {
+        await refreshDriveSlot(res.backupEntry.accountSlot);
+      }
+      if (res.backupStatus === 'failed') {
+        patchSlot(chosenSlot, { error: res.message });
+        appendAudit('storage', res.message, 'warn');
+      } else {
+        patchSlot(chosenSlot, { notice: res.message });
+        appendAudit(
+          'storage',
+          `${res.primaryEntry.fileName} -> ${chosenSlot} (${res.primaryEntry.sha256.slice(0, 12)}) [${res.backupStatus}]`
+        );
+      }
+      showToast(
+        res.backupStatus === 'completed'
+          ? `Saved & mirrored (${chosenSlot} + ${res.primaryEntry.backupAccountSlot})`
+          : res.backupStatus === 'needs-second-account'
+            ? `Saved to ${chosenSlot} (needs 2nd acct)`
+            : res.backupStatus === 'failed'
+              ? `Saved to ${chosenSlot} (backup failed)`
+              : `Uploaded to Account ${chosenSlot}`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Binary upload failed.';
       patchSlot(chosenSlot, { error: msg });
@@ -441,14 +548,30 @@ export default function App() {
     }
     patchSlot(slot, { busy: true, error: null });
     try {
-      const { token, folderId } = await ensureSlotFolder(slot);
       const filename = `${slugify(model.name)}-agent.json`;
-      const content = exportActionModelJson(model);
-      const uploaded = await uploadFileToDrive(token, folderId, filename, content, 'application/json');
-      recordIndexEntry(slot, uploaded, uploaded.sha256 || '');
-      await refreshDriveSlot(slot, token);
-      patchSlot(slot, { notice: `Saved "${filename}" to Account ${slot} / ModelFoundry.` });
-      showToast(`Saved "${model.name}" to Account ${slot}`);
+      const bytes = new TextEncoder().encode(exportActionModelJson(model));
+      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
+      const res = await uploadArtifactWithStrategy({
+        primarySlot: slot,
+        filename,
+        data: bytes,
+        mimeType: 'application/json',
+        sha256Hint: sha256,
+      });
+      await refreshDriveSlot(slot);
+      if (res.backupEntry && !res.backupReused) {
+        await refreshDriveSlot(res.backupEntry.accountSlot);
+      }
+      if (res.backupStatus === 'failed') {
+        patchSlot(slot, { error: res.message });
+      } else {
+        patchSlot(slot, { notice: res.message });
+      }
+      showToast(
+        res.backupStatus === 'completed'
+          ? `Saved & mirrored "${model.name}"`
+          : `Saved "${model.name}" to Account ${slot}`
+      );
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Drive upload failed.' });
     } finally {
@@ -464,14 +587,30 @@ export default function App() {
     }
     patchSlot(slot, { busy: true, error: null });
     try {
-      const { token, folderId } = await ensureSlotFolder(slot);
       const filename = `${slugify(model.name)}-weights.json`;
-      const content = exportJsonWeights(model);
-      const uploaded = await uploadFileToDrive(token, folderId, filename, content, 'application/json');
-      recordIndexEntry(slot, uploaded, uploaded.sha256 || '');
-      await refreshDriveSlot(slot, token);
-      patchSlot(slot, { notice: `Saved "${filename}" to Account ${slot} / ModelFoundry.` });
-      showToast(`Saved "${model.name}" to Account ${slot}`);
+      const bytes = new TextEncoder().encode(exportJsonWeights(model));
+      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
+      const res = await uploadArtifactWithStrategy({
+        primarySlot: slot,
+        filename,
+        data: bytes,
+        mimeType: 'application/json',
+        sha256Hint: sha256,
+      });
+      await refreshDriveSlot(slot);
+      if (res.backupEntry && !res.backupReused) {
+        await refreshDriveSlot(res.backupEntry.accountSlot);
+      }
+      if (res.backupStatus === 'failed') {
+        patchSlot(slot, { error: res.message });
+      } else {
+        patchSlot(slot, { notice: res.message });
+      }
+      showToast(
+        res.backupStatus === 'completed'
+          ? `Saved & mirrored "${model.name}"`
+          : `Saved "${model.name}" to Account ${slot}`
+      );
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Drive upload failed.' });
     } finally {
@@ -482,25 +621,56 @@ export default function App() {
   const handleSyncAllToDrive = async (slot: DriveAccountSlot) => {
     patchSlot(slot, { busy: true, error: null, notice: null });
     try {
-      const { token, folderId } = await ensureSlotFolder(slot);
+      let workingIndex = cloudFileIndex;
       let count = 0;
-      for (const m of actionModels) {
-        const uploaded = await uploadFileToDrive(
-          token, folderId, `${slugify(m.name)}-agent.json`, exportActionModelJson(m), 'application/json'
-        );
-        recordIndexEntry(slot, uploaded, uploaded.sha256 || '');
+      let mirrored = 0;
+      let backupFailures = 0;
+      let needsSecond = false;
+      const items: Array<{ filename: string; content: string }> = [
+        ...actionModels.map((m) => ({
+          filename: `${slugify(m.name)}-agent.json`,
+          content: exportActionModelJson(m),
+        })),
+        ...models.map((m) => ({
+          filename: `${slugify(m.name)}-weights.json`,
+          content: exportJsonWeights(m),
+        })),
+      ];
+      const encoder = new TextEncoder();
+      for (const item of items) {
+        const bytes = encoder.encode(item.content);
+        const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
+        const res = await uploadArtifactWithStrategy({
+          primarySlot: slot,
+          filename: item.filename,
+          data: bytes,
+          mimeType: 'application/json',
+          sha256Hint: sha256,
+          existingIndex: workingIndex,
+        });
+        const merged = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
+        workingIndex = mergeCloudIndexEntries(workingIndex, merged);
         count++;
+        if (res.backupStatus === 'completed') mirrored++;
+        if (res.backupStatus === 'failed') backupFailures++;
+        if (res.backupStatus === 'needs-second-account') needsSecond = true;
       }
-      for (const m of models) {
-        const uploaded = await uploadFileToDrive(
-          token, folderId, `${slugify(m.name)}-weights.json`, exportJsonWeights(m), 'application/json'
-        );
-        recordIndexEntry(slot, uploaded, uploaded.sha256 || '');
-        count++;
+      await refreshDriveSlot(slot);
+      if (mirrored > 0) {
+        const other: DriveAccountSlot = slot === 'A' ? 'B' : 'A';
+        if (driveSlots[other].token) await refreshDriveSlot(other);
       }
-      await refreshDriveSlot(slot, token);
-      patchSlot(slot, { notice: `Synced ${count} model(s) to Account ${slot}.` });
-      appendAudit('storage', `Synced ${count} models to Account ${slot}`);
+      const msg =
+        strategy === 'mirror-backup'
+          ? needsSecond
+            ? `Synced ${count} model(s) to Account ${slot}. Connect Account ${slot === 'A' ? 'B' : 'A'} to mirror backups.`
+            : backupFailures > 0
+              ? `Synced ${count} model(s) to Account ${slot} (${mirrored} mirrored, ${backupFailures} backup failed).`
+              : `Synced & verified mirror for ${mirrored}/${count} model(s) across Account A & B.`
+          : `Synced ${count} model(s) to Account ${slot}.`;
+      if (backupFailures > 0) patchSlot(slot, { error: msg });
+      else patchSlot(slot, { notice: msg });
+      appendAudit('storage', msg, backupFailures > 0 ? 'warn' : 'info');
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Sync failed.' });
     } finally {
@@ -511,16 +681,29 @@ export default function App() {
   const handleUploadFactsToDrive = async (slot: DriveAccountSlot) => {
     patchSlot(slot, { busy: true, error: null });
     try {
-      const { token, folderId } = await ensureSlotFolder(slot);
       const jsonl = facts
         .filter((f) => f.approved && f.status !== 'conflict')
         .map((f) => JSON.stringify({ topic: f.topic, statement: f.statement, confidence: f.confidence }))
         .join('\n');
       const filename = `verified-corpus-${new Date().toISOString().slice(0, 10)}.jsonl`;
-      const uploaded = await uploadFileToDrive(token, folderId, filename, jsonl, 'application/x-ndjson');
-      recordIndexEntry(slot, uploaded, uploaded.sha256 || '');
-      await refreshDriveSlot(slot, token);
-      patchSlot(slot, { notice: `Uploaded "${filename}" to Account ${slot}.` });
+      const bytes = new TextEncoder().encode(jsonl);
+      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
+      const res = await uploadArtifactWithStrategy({
+        primarySlot: slot,
+        filename,
+        data: bytes,
+        mimeType: 'application/x-ndjson',
+        sha256Hint: sha256,
+      });
+      await refreshDriveSlot(slot);
+      if (res.backupEntry && !res.backupReused) {
+        await refreshDriveSlot(res.backupEntry.accountSlot);
+      }
+      if (res.backupStatus === 'failed') {
+        patchSlot(slot, { error: res.message });
+      } else {
+        patchSlot(slot, { notice: res.message });
+      }
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Dataset upload failed.' });
     } finally {
@@ -583,7 +766,21 @@ export default function App() {
     if (!token) return;
     try {
       await deleteDriveFile(token, file.id);
-      setCloudFileIndex((prev) => prev.filter((e) => !(e.driveFileId === file.id && e.accountSlot === slot)));
+      setCloudFileIndex((prev) =>
+        prev
+          .filter((e) => !(e.driveFileId === file.id && e.accountSlot === slot))
+          .map((e) =>
+            e.backupAccountSlot === slot && e.backupDriveFileId === file.id
+              ? {
+                  ...e,
+                  backupDriveFileId: undefined,
+                  backupVerifiedAt: undefined,
+                  backupStatus: 'pending',
+                  backupError: `Backup copy was deleted from Account ${slot}.`,
+                }
+              : e
+          )
+      );
       await refreshDriveSlot(slot, token);
       patchSlot(slot, { notice: `Deleted "${file.name}" from Account ${slot}.` });
       appendAudit('storage', `Deleted ${file.name} from Account ${slot}`, 'warn');
@@ -1431,6 +1628,7 @@ export default function App() {
             onSyncAllToDrive={handleSyncAllToDrive}
             onUploadFactsToDrive={handleUploadFactsToDrive}
             onUploadBinaryFile={handleUploadBinaryFile}
+            onRetryMirrorBackup={handleRetryMirrorBackup}
             onDownloadDriveFile={handleDownloadDriveFile}
             onImportDriveModel={handleImportDriveModel}
             onImportDriveDataset={handleImportDriveDataset}

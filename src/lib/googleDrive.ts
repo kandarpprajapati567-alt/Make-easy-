@@ -50,6 +50,15 @@ export interface CloudFileIndexEntry {
   webViewLink?: string;
   resumableSessionUrl?: string;
   bytesUploaded?: number;
+  // Optional mirror-backup tracking fields (backward compatible with existing indexes)
+  copyRole?: 'primary' | 'backup';
+  originalFileId?: string;
+  primaryAccountSlot?: DriveAccountSlot;
+  backupAccountSlot?: DriveAccountSlot;
+  backupDriveFileId?: string;
+  backupStatus?: 'completed' | 'pending' | 'failed' | 'needs-second-account';
+  backupError?: string;
+  backupVerifiedAt?: string;
 }
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';

@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/gpuWorkerBridge.test.ts src/lib/actionEngine.test.ts src/lib/neuralEngine.test.ts src/lib/verifier.test.ts src/lib/datasetParser.test.ts src/lib/upgradeModules.test.ts src/lib/trainingEngineV3.test.ts"
+    "test": "tsx --test src/lib/gpuWorkerBridge.test.ts src/lib/actionEngine.test.ts src/lib/neuralEngine.test.ts src/lib/verifier.test.ts src/lib/datasetParser.test.ts src/lib/upgradeModules.test.ts src/lib/trainingEngineV3.test.ts src/lib/mirrorBackup.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

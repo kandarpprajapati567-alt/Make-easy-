@@ -75,6 +75,7 @@ interface StorageViewProps {
   onSyncAllToDrive: (slot: DriveAccountSlot) => void;
   onUploadFactsToDrive: (slot: DriveAccountSlot) => void;
   onUploadBinaryFile: (file: File, manualSlot?: DriveAccountSlot) => Promise<void>;
+  onRetryMirrorBackup: (entry: CloudFileIndexEntry) => Promise<void>;
   onDownloadDriveFile: (slot: DriveAccountSlot, file: DriveFileItem) => void;
   onImportDriveModel: (slot: DriveAccountSlot, file: DriveFileItem) => void;
   onImportDriveDataset: (slot: DriveAccountSlot, file: DriveFileItem) => void;
@@ -115,6 +116,7 @@ export function StorageView({
   onSyncAllToDrive,
   onUploadFactsToDrive,
   onUploadBinaryFile,
+  onRetryMirrorBackup,
   onDownloadDriveFile,
   onImportDriveModel,
   onImportDriveDataset,
@@ -151,6 +153,7 @@ export function StorageView({
   }, [shards.length, models.length, actionModels.length]);
 
   const anyDriveConnected = driveA.connected || driveB.connected;
+  const bothDrivesConnected = driveA.connected && driveB.connected;
   const verifiedTotalLimit =
     (driveA.connected && driveA.quota?.limitBytes ? driveA.quota.limitBytes : 0) +
     (driveB.connected && driveB.quota?.limitBytes ? driveB.quota.limitBytes : 0);
@@ -495,6 +498,25 @@ export function StorageView({
             </div>
           </div>
 
+          {strategy === 'mirror-backup' && (
+            <p
+              role="status"
+              className={`text-[11px] rounded-lg px-3 py-2 border ${
+                bothDrivesConnected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-amber-50 border-amber-200 text-amber-800'
+              }`}
+            >
+              {bothDrivesConnected
+                ? 'Mirror Backup active: every upload saves a primary copy and a SHA-256 verified duplicate across Account A and Account B.'
+                : `Mirror Backup requires both Google Account A and Account B connected. ${
+                    anyDriveConnected
+                      ? `Currently only Account ${driveA.connected ? 'A' : 'B'} is connected — uploads will save the primary copy and mark backup as needing a second account.`
+                      : 'Connect both accounts above to enable real dual-account mirroring.'
+                  }`}
+            </p>
+          )}
+
           {uploadProgress && (
             <div className="space-y-1 text-xs">
               <div className="flex justify-between tabular-nums">
@@ -553,31 +575,91 @@ export function StorageView({
                     <th className="px-3 py-2 font-medium text-right">Size</th>
                     <th className="px-3 py-2 font-medium">SHA-256</th>
                     <th className="px-3 py-2 font-medium">Status</th>
+                    <th className="px-3 py-2 font-medium">Backup</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 tabular-nums">
-                  {filteredIndex.map((entry) => (
-                    <tr key={entry.id} className="hover:bg-slate-50">
-                      <td className="px-3 py-2 font-medium text-slate-900 max-w-[200px] truncate">
-                        {entry.fileName}
-                      </td>
-                      <td className="px-3 py-2 font-mono font-bold text-blue-700">
-                        {entry.accountSlot}
-                      </td>
-                      <td className="px-3 py-2 uppercase text-[10px] text-slate-600">
-                        {entry.category}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
-                        {formatBytes(entry.sizeBytes)}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[10px] text-slate-500">
-                        {entry.sha256.slice(0, 12)}…
-                      </td>
-                      <td className="px-3 py-2 text-[10px] font-semibold uppercase text-emerald-700">
-                        {entry.uploadStatus}
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredIndex.map((entry) => {
+                    const canRetryMirror =
+                      entry.copyRole !== 'backup' &&
+                      (entry.backupStatus === 'failed' ||
+                        entry.backupStatus === 'pending' ||
+                        entry.backupStatus === 'needs-second-account');
+                    return (
+                      <tr key={entry.id} className="hover:bg-slate-50">
+                        <td className="px-3 py-2 font-medium text-slate-900 max-w-[200px] truncate">
+                          {entry.fileName}
+                        </td>
+                        <td className="px-3 py-2 font-mono font-bold text-blue-700">
+                          {entry.accountSlot}
+                        </td>
+                        <td className="px-3 py-2 uppercase text-[10px] text-slate-600">
+                          {entry.category}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                          {formatBytes(entry.sizeBytes)}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[10px] text-slate-500">
+                          {entry.sha256 ? `${entry.sha256.slice(0, 12)}…` : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-[10px] font-semibold uppercase text-emerald-700">
+                          {entry.uploadStatus}
+                        </td>
+                        <td className="px-3 py-2 text-[10px] whitespace-nowrap">
+                          {entry.copyRole === 'backup' ? (
+                            <span className="font-medium text-slate-600">
+                              Mirror of {entry.primaryAccountSlot || '?'}
+                            </span>
+                          ) : entry.backupStatus === 'completed' ? (
+                            <span className="font-semibold text-emerald-700">
+                              → {entry.backupAccountSlot}: Verified
+                            </span>
+                          ) : entry.backupStatus === 'needs-second-account' ? (
+                            <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium" title={entry.backupError}>
+                              Needs 2nd acct
+                              {bothDrivesConnected && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRetryMirrorBackup(entry)}
+                                  className="text-blue-700 font-semibold hover:underline"
+                                >
+                                  Mirror
+                                </button>
+                              )}
+                            </span>
+                          ) : entry.backupStatus === 'failed' ? (
+                            <span className="inline-flex items-center gap-1.5 text-red-700 font-semibold" title={entry.backupError}>
+                              Failed
+                              {canRetryMirror && bothDrivesConnected && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRetryMirrorBackup(entry)}
+                                  className="text-blue-700 hover:underline"
+                                >
+                                  Retry
+                                </button>
+                              )}
+                            </span>
+                          ) : entry.backupStatus === 'pending' ? (
+                            <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium" title={entry.backupError}>
+                              Pending
+                              {canRetryMirror && bothDrivesConnected && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRetryMirrorBackup(entry)}
+                                  className="text-blue-700 font-semibold hover:underline"
+                                >
+                                  Mirror
+                                </button>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -742,20 +824,27 @@ export function StorageView({
           })}
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-          <label htmlFor="alloc-strategy" className="font-medium text-slate-600">
-            Local shard allocation rule
-          </label>
-          <select
-            id="alloc-strategy"
-            value={strategy}
-            onChange={(e) => onChangeStrategy(e.target.value as AllocationStrategy)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
-          >
-            <option value="auto-shard">Auto-Shard Evenly</option>
-            <option value="fill-primary">Fill Primary First</option>
-            <option value="mirror-backup">Mirror Backup</option>
-          </select>
+        <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <label htmlFor="alloc-strategy" className="font-medium text-slate-600">
+              Storage strategy (uploads &amp; shard tracking)
+            </label>
+            <select
+              id="alloc-strategy"
+              value={strategy}
+              onChange={(e) => onChangeStrategy(e.target.value as AllocationStrategy)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
+            >
+              <option value="auto-shard">Auto-Shard Evenly</option>
+              <option value="fill-primary">Fill Primary First</option>
+              <option value="mirror-backup">Mirror Backup</option>
+            </select>
+          </div>
+          {strategy === 'mirror-backup' && !bothDrivesConnected && (
+            <p className="text-[11px] text-amber-700">
+              Mirror Backup copies each upload to both Account A and Account B with SHA-256 verification. Connect a second Google Drive account above to activate mirroring.
+            </p>
+          )}
         </div>
       </section>
 
