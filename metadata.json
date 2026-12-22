@@ -1,0 +1,6 @@
+{
+  "name": "ModelFoundry",
+  "description": "Build, cross-verify internet data from multiple APIs, train custom AI models from scratch, pool multi-account cloud storage, and export runnable local models.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
