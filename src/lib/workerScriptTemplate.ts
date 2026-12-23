@@ -12,6 +12,8 @@
  * - Improved sampling: temperature, top_k, top_p (nucleus), repetition_penalty, optional seed, EOS stop
  * - Strict Bearer auth, CORS allowlist, HF allowlist, single-GPU mutex, safe OUT_DIR path resolution
  */
+import { buildMultimodalWorkerPythonAddon } from './multimodalWorkerTemplate';
+
 export function buildWorkerPythonScript(): string {
   return `#!/usr/bin/env python3
 """
@@ -1720,6 +1722,9 @@ def evaluate_loaded(_auth=Depends(verify_token)):
         "englishSample": en_s,
         "notes": "LoRA adapter evaluation sample generated under model.eval() + no_grad().",
     }
+
+
+${buildMultimodalWorkerPythonAddon()}
 
 
 if __name__ == "__main__":

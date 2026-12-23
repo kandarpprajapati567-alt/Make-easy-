@@ -1,5 +1,6 @@
 export type NavSection =
   | 'overview'
+  | 'pipeline'
   | 'studio'
   | 'data'
   | 'train'
@@ -80,7 +81,7 @@ export interface StorageAccount {
   createdAt: string;
 }
 
-export type AllocationStrategy = 'auto-shard' | 'fill-primary' | 'mirror-backup';
+export type AllocationStrategy = 'auto-shard' | 'fill-primary';
 
 export interface DatasetShard {
   id: string;

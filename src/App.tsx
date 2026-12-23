@@ -44,10 +44,17 @@ import {
 } from './lib/actionEngine';
 import { exportActionModelJson } from './lib/actionExporters';
 import {
+  EMPTY_MULTIMODAL_ARTIFACTS,
   loadWorkspaceState,
   pickTargetAccount,
   saveWorkspaceState,
+  type PersistedMultimodalArtifacts,
+  type PersistedMultimodalItem,
 } from './lib/storageDb';
+import {
+  cleanupAfterModelDelete,
+  type CollectedMediaPack,
+} from './lib/parallelAgentWorkflow';
 import {
   buildTrainingSamples,
   NeuralLanguageModel,
@@ -83,9 +90,15 @@ import {
   type DriveQuotaInfo,
 } from './lib/googleDrive';
 import {
+  reconstructDatasetFromManifest,
+  uploadDatasetSharded,
+  upsertDatasetManifest,
+  type DatasetShardManifest,
+} from './lib/autoShard';
+import {
+  backupModelBeforeUpgrade,
   mergeCloudIndexEntries,
-  mirrorExistingPrimaryEntry,
-  uploadWithMirrorBackup,
+  type ModelBackupRecord,
 } from './lib/mirrorBackup';
 import {
   listLocalFolderFiles,
@@ -109,11 +122,13 @@ import { ModelStudioView } from './components/ModelStudioView';
 import { RegistryEvalView } from './components/RegistryEvalView';
 import { AgentRagView } from './components/AgentRagView';
 import { SecurityDiagnosticsView } from './components/SecurityDiagnosticsView';
+import { GuidedPipelineView } from './components/GuidedPipelineView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
 const TABS: Array<{ id: NavSection; label: string }> = [
   { id: 'overview', label: 'Overview' },
+  { id: 'pipeline', label: 'Pipeline' },
   { id: 'studio', label: 'Model Studio' },
   { id: 'data', label: 'Data' },
   { id: 'train', label: 'Train & Run' },
@@ -203,13 +218,38 @@ export default function App() {
   const [archConfig, setArchConfig] = useState<ModelArchitectureConfig>(DEFAULT_ARCH_CONFIG);
   const [selectedGpuId, setSelectedGpuId] = useState<string>('t4-16');
   const [cloudFileIndex, setCloudFileIndex] = useState<CloudFileIndexEntry[]>([]);
+  const [datasetManifests, setDatasetManifests] = useState<DatasetShardManifest[]>([]);
+  const [modelBackups, setModelBackups] = useState<ModelBackupRecord[]>([]);
   const [ragChunks, setRagChunks] = useState<MemoryChunk[]>([]);
   const [conversationMemory, setConversationMemory] = useState<ConversationTurn[]>([]);
   const [modelRegistry, setModelRegistry] = useState<ModelRegistryEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [agentPlans, setAgentPlans] = useState<AgentPlan[]>([]);
+  const [multimodalArtifacts, setMultimodalArtifacts] = useState<PersistedMultimodalArtifacts>(EMPTY_MULTIMODAL_ARTIFACTS);
+  const [bpeTokenizerArtifact, setBpeTokenizerArtifact] = useState<string | null>(null);
+  const [collectedMediaPack, setCollectedMediaPack] = useState<CollectedMediaPack | null>(null);
+
+  // Shared Colab GPU connection lifted across Text GPU, Multimodal Lab & Parallel Agents
+  const [sharedWorkerUrl, setSharedWorkerUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem('mf_gpu_worker_url_v1') || 'http://localhost:8787';
+    } catch {
+      return 'http://localhost:8787';
+    }
+  });
+  const [sharedWorkerToken, setSharedWorkerToken] = useState<string>(''); // RAM only
+  useEffect(() => {
+    try {
+      localStorage.setItem('mf_gpu_worker_url_v1', sharedWorkerUrl);
+    } catch {
+      // ignore storage errors
+    }
+  }, [sharedWorkerUrl]);
+
   const [uploadPreference, setUploadPreference] = useState<'auto-most-free' | 'prefer-A' | 'prefer-B'>('auto-most-free');
   const [uploadProgress, setUploadProgress] = useState<{ fileName: string; uploaded: number; total: number } | null>(null);
+  const [shardProgress, setShardProgress] = useState<{ message: string; completed: number; total: number } | null>(null);
+  const shardSourceFilesRef = useRef<Map<string, File>>(new Map());
 
   const tasksRef = useRef<WorkspaceTask[]>(tasks);
   const notesRef = useRef<WorkspaceNote[]>(notes);
@@ -222,7 +262,7 @@ export default function App() {
   const [verifyingAi, setVerifyingAi] = useState(false);
   const [collectError, setCollectError] = useState<string | null>(null);
 
-  const [createInitialMode, setCreateInitialMode] = useState<'action' | 'text'>('text');
+  const [createInitialMode, setCreateInitialMode] = useState<'action' | 'text' | 'multimodal'>('text');
   const [improveModelId, setImproveModelId] = useState<string | null>(null);
 
   // Live Autonomous Loop state
@@ -359,26 +399,47 @@ export default function App() {
     B: driveSlots.B.email || 'Account B',
   });
 
-  const uploadArtifactWithStrategy = async (params: {
-    primarySlot: DriveAccountSlot;
-    filename: string;
-    data: Blob | Uint8Array;
-    mimeType: string;
-    sha256Hint?: string;
-    existingIndex?: CloudFileIndexEntry[];
-    onProgress?: (slot: DriveAccountSlot, uploaded: number, total: number) => void;
-  }) => {
+  const recordSingleIndexEntry = (
+    slot: DriveAccountSlot,
+    file: DriveFileItem,
+    sha256: string,
+    version = 1,
+    associationId?: string
+  ) => {
+    const now = new Date().toISOString();
+    const entry: CloudFileIndexEntry = {
+      id: `idx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      driveFileId: file.id,
+      accountSlot: slot,
+      accountEmail: driveSlots[slot].email || `Account ${slot}`,
+      fileName: file.name,
+      category: classifyAssetCategory(file.name),
+      mimeType: file.mimeType,
+      sizeBytes: file.sizeBytes,
+      sha256,
+      associationId,
+      version,
+      uploadStatus: 'completed',
+      createdAt: now,
+      lastVerifiedAt: now,
+      webViewLink: file.webViewLink,
+    };
+    setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, [entry]));
+  };
+
+  /**
+   * Model-upgrade-ONLY explicit mirror backup.
+   * Never invoked by normal uploads, datasets, regular saves, action models, Sync All, or new models.
+   */
+  const handleBackupModelBeforeUpgrade = async (model: SavedModel): Promise<ModelBackupRecord> => {
     const connectedSlots = getConnectedDriveSlots();
-    const res = await uploadWithMirrorBackup({
-      strategy,
-      primarySlot: params.primarySlot,
+    const preferred =
+      connectedSlots.includes('A') ? 'A' : connectedSlots[0];
+    const { record, indexEntries } = await backupModelBeforeUpgrade({
+      model,
+      primarySlot: preferred,
       connectedSlots,
       accountEmails: getAccountEmailMap(),
-      existingIndex: params.existingIndex ?? cloudFileIndex,
-      filename: params.filename,
-      data: params.data,
-      mimeType: params.mimeType,
-      sha256Hint: params.sha256Hint,
       uploadFn: async (slot, fname, data, mimeType) => {
         const { token, folderId } = await ensureSlotFolder(slot);
         const uploaded = await uploadBinaryResumableToDrive({
@@ -387,146 +448,254 @@ export default function App() {
           filename: fname,
           data,
           mimeType,
-          onProgress: params.onProgress
-            ? (up, total) => params.onProgress?.(slot, up, total)
-            : undefined,
         });
         return { file: uploaded.file, sha256: uploaded.sha256 };
       },
     });
-    const toMerge = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
-    setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, toMerge));
-    return res;
+    setModelBackups((prev) => [record, ...prev].slice(0, 100));
+    if (indexEntries.length > 0) {
+      setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, indexEntries));
+    }
+    for (const s of connectedSlots) {
+      await refreshDriveSlot(s);
+    }
+    if (record.status === 'completed') {
+      appendAudit('storage', `Upgrade backup verified for ${model.name} v${record.modelVersion} (${record.primaryAccountSlot} + ${record.backupAccountSlot})`);
+      showToast(`Backup verified for v${record.modelVersion}`);
+    } else {
+      appendAudit('storage', `Upgrade backup ${record.status} for ${model.name} v${record.modelVersion}: ${record.error || ''}`, 'warn');
+    }
+    return record;
   };
 
-  const handleRetryMirrorBackup = async (entry: CloudFileIndexEntry) => {
-    const primarySlot = entry.primaryAccountSlot ?? entry.accountSlot;
-    const connectedSlots = getConnectedDriveSlots();
-    const backupSlot = connectedSlots.find((s) => s !== primarySlot);
-    if (!backupSlot) {
-      patchSlot(primarySlot, {
-        notice: `Connect Google Account ${primarySlot === 'A' ? 'B' : 'A'} to create a mirror backup.`,
-      });
-      showToast(`Connect Account ${primarySlot === 'A' ? 'B' : 'A'} to mirror`);
+  /**
+   * Real distributed Auto-Shard dataset upload: slices File via Blob.slice (bounded memory),
+   * checks live Drive API free quota per account, uploads shards across A & B, and saves a manifest.
+   */
+  const handleShardedDatasetUpload = async (
+    file: File,
+    shardSizeBytes: number,
+    retryManifest?: DatasetShardManifest
+  ) => {
+    const connectedAccounts = getConnectedDriveSlots().map((slot) => ({
+      slot,
+      email: driveSlots[slot].email || `Account ${slot}`,
+      quota: driveSlots[slot].quota,
+    }));
+
+    if (connectedAccounts.length === 0) {
+      showToast('Connect Account A or B first in Cloud Storage.');
       return;
     }
 
-    patchSlot(backupSlot, { busy: true, error: null });
+    // Refresh live Drive quotas before allocating shards
+    const freshQuotas = new Map<DriveAccountSlot, DriveQuotaInfo | null>();
+    for (const acc of connectedAccounts) {
+      try {
+        const tok = driveSlots[acc.slot].token;
+        if (tok) {
+          const q = await getDriveQuota(tok);
+          freshQuotas.set(acc.slot, q);
+          patchSlot(acc.slot, { quota: q });
+        }
+      } catch {
+        freshQuotas.set(acc.slot, acc.quota);
+      }
+    }
+
+    const activeAccounts = connectedAccounts.map((a) => ({
+      ...a,
+      quota: freshQuotas.get(a.slot) ?? a.quota,
+    }));
+
+    setShardProgress({
+      message: `Planning distributed shard allocation for "${file.name}"...`,
+      completed: 0,
+      total: retryManifest?.totalShards ?? Math.max(1, Math.ceil(file.size / shardSizeBytes)),
+    });
+
     try {
-      const res = await mirrorExistingPrimaryEntry({
-        primaryEntry: entry,
-        connectedSlots,
-        accountEmails: getAccountEmailMap(),
-        existingIndex: cloudFileIndex,
-        downloadFn: async (slot, driveFileId) => {
-          const { token } = await ensureSlotFolder(slot);
-          return downloadDriveBinaryFile(token, driveFileId);
+      const res = await uploadDatasetSharded({
+        file,
+        originalName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        shardSizeBytes,
+        connectedAccounts: activeAccounts,
+        existingManifest: retryManifest,
+        onManifestUpdate: (m) => {
+          setDatasetManifests((prev) => upsertDatasetManifest(prev, m));
+          shardSourceFilesRef.current.set(m.datasetId, file);
         },
-        uploadFn: async (slot, fname, data, mimeType) => {
+        onProgress: (info) =>
+          setShardProgress({
+            message: info.statusMessage,
+            completed: info.completedShards,
+            total: info.totalShards,
+          }),
+        uploadShardFn: async (slot, fname, shardBlob, mimeType) => {
           const { token, folderId } = await ensureSlotFolder(slot);
           const uploaded = await uploadBinaryResumableToDrive({
             token,
             folderId,
             filename: fname,
-            data,
+            data: shardBlob,
             mimeType,
           });
+          recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256, 1, retryManifest?.datasetId);
           return { file: uploaded.file, sha256: uploaded.sha256 };
         },
       });
-      const toMerge = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
-      setCloudFileIndex((prev) => mergeCloudIndexEntries(prev, toMerge));
-      if (res.backupStatus === 'completed') {
-        await refreshDriveSlot(backupSlot);
-        patchSlot(backupSlot, { notice: res.message });
-        appendAudit('storage', `Mirror backup verified: ${entry.fileName} (${primarySlot} -> ${backupSlot})`);
-      } else {
-        patchSlot(primarySlot, { error: res.message });
-        appendAudit('storage', `Mirror retry failed for ${entry.fileName}: ${res.primaryEntry.backupError || ''}`, 'warn');
+
+      for (const acc of activeAccounts) {
+        await refreshDriveSlot(acc.slot);
       }
-      showToast(res.backupStatus === 'completed' ? `Mirrored to Account ${backupSlot}` : 'Mirror backup failed');
+
+      if (res.blockedReason) {
+        showToast('Insufficient Drive space for sharded dataset');
+        appendAudit('storage', `Auto-Shard stopped: ${res.blockedReason}`, 'warn');
+      } else if (res.manifest.status === 'completed') {
+        shardSourceFilesRef.current.delete(res.manifest.datasetId);
+        showToast(`Sharded upload complete (${res.manifest.totalShards} shards)`);
+        appendAudit(
+          'storage',
+          `Auto-Shard complete: ${file.name} (${res.manifest.totalShards} shards, ${res.skippedCount} reused)`
+        );
+      } else {
+        showToast(`Partial upload: ${res.failedCount} shard(s) failed`);
+        appendAudit('storage', `Auto-Shard partial for ${file.name}: ${res.failedCount} failed`, 'warn');
+      }
     } finally {
-      patchSlot(backupSlot, { busy: false });
+      setShardProgress(null);
     }
   };
 
-  const handleUploadBinaryFile = async (file: File, manualSlot?: DriveAccountSlot) => {
-    const connected = (['A', 'B'] as DriveAccountSlot[])
-      .filter((s) => Boolean(driveSlots[s].token))
-      .map((s) => ({ slot: s, quota: driveSlots[s].quota }));
-
-    if (connected.length === 0) {
-      showToast('Connect Account A or B first in Cloud Storage.');
+  const handleRetryDatasetManifest = async (
+    manifest: DatasetShardManifest,
+    replacementFile?: File
+  ) => {
+    const file = replacementFile ?? shardSourceFilesRef.current.get(manifest.datasetId);
+    if (!file) {
+      showToast('Re-select the exact source dataset file to retry failed shards.');
       return;
     }
+    if (file.size !== manifest.originalSizeBytes) {
+      showToast(`File size mismatch: expected ${manifest.originalSizeBytes} bytes, got ${file.size} bytes.`);
+      return;
+    }
+    await handleShardedDatasetUpload(file, manifest.shardSizeBytes, manifest);
+  };
 
-    const chosenSlot =
-      manualSlot && driveSlots[manualSlot].token
-        ? manualSlot
-        : selectBestDriveAccount({
-            connectedAccounts: connected,
-            fileSizeBytes: file.size,
-            preference: uploadPreference,
-          });
+  const handleReconstructDataset = async (manifest: DatasetShardManifest) => {
+    setShardProgress({
+      message: `Reconstructing "${manifest.originalName}"...`,
+      completed: 0,
+      total: manifest.totalShards,
+    });
+    try {
+      const res = await reconstructDatasetFromManifest({
+        manifest,
+        onProgress: (completed, total, message) =>
+          setShardProgress({ completed, total, message }),
+        downloadShardFn: async (slot, driveFileId) => {
+          const tok = driveSlots[slot].token;
+          if (!tok) throw new Error(`Connect Google Account ${slot} to download shard.`);
+          return downloadDriveBinaryFile(tok, driveFileId);
+        },
+      });
+      if (!res.ok) {
+        const updated: DatasetShardManifest = {
+          ...manifest,
+          reconstructionStatus: 'failed',
+          reconstructionError: res.error,
+          updatedAt: new Date().toISOString(),
+        };
+        setDatasetManifests((prev) => upsertDatasetManifest(prev, updated));
+        showToast('Dataset reconstruction failed verification');
+        appendAudit('storage', `Reconstruction failed for ${manifest.originalName}: ${res.error}`, 'warn');
+        return;
+      }
 
+      const updated: DatasetShardManifest = {
+        ...manifest,
+        reconstructionStatus: 'verified',
+        reconstructionError: undefined,
+        lastReconstructedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      setDatasetManifests((prev) => upsertDatasetManifest(prev, updated));
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = manifest.originalName;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Verified & downloaded "${manifest.originalName}"`);
+      appendAudit('storage', `Reconstructed & verified ${manifest.originalName} (${res.verifiedShards} shards)`);
+    } finally {
+      setShardProgress(null);
+    }
+  };
+
+  const chooseSingleTargetSlot = (fileSizeBytes: number, manualSlot?: DriveAccountSlot): DriveAccountSlot | null => {
+    const connected = getConnectedDriveSlots().map((s) => ({ slot: s, quota: driveSlots[s].quota }));
+    if (connected.length === 0) return null;
+    if (manualSlot && driveSlots[manualSlot].token) return manualSlot;
+    const effectivePref =
+      uploadPreference !== 'auto-most-free'
+        ? uploadPreference
+        : strategy === 'fill-primary'
+          ? 'prefer-A'
+          : 'auto-most-free';
+    return selectBestDriveAccount({
+      connectedAccounts: connected,
+      fileSizeBytes,
+      preference: effectivePref,
+    });
+  };
+
+  // Normal single-file upload — NEVER creates mirror copies
+  const handleUploadBinaryFile = async (file: File, manualSlot?: DriveAccountSlot) => {
+    const chosenSlot = chooseSingleTargetSlot(file.size, manualSlot);
     if (!chosenSlot) {
-      showToast('Insufficient free verified Drive space for this file.');
+      showToast(
+        getConnectedDriveSlots().length === 0
+          ? 'Connect Account A or B first in Cloud Storage.'
+          : 'Insufficient free verified Drive space for this file.'
+      );
       return;
     }
 
     const buf = await file.arrayBuffer();
     const sha256 = await computeSha256Hex(buf);
-    if (strategy !== 'mirror-backup') {
-      const dup = findDuplicateBySha256(cloudFileIndex, sha256, chosenSlot);
-      if (dup) {
-        patchSlot(chosenSlot, {
-          notice: `Duplicate skipped — "${file.name}" matches existing "${dup.fileName}" (SHA-256 verified).`,
-        });
-        appendAudit('storage', `Duplicate skipped: ${file.name} matched ${dup.fileName} on Account ${chosenSlot}`);
-        showToast(`Already uploaded on Account ${chosenSlot}`);
-        return;
-      }
+    const dup = findDuplicateBySha256(cloudFileIndex, sha256, chosenSlot);
+    if (dup) {
+      patchSlot(chosenSlot, {
+        notice: `Duplicate skipped — "${file.name}" matches existing "${dup.fileName}" (SHA-256 verified).`,
+      });
+      appendAudit('storage', `Duplicate skipped: ${file.name} matched ${dup.fileName} on Account ${chosenSlot}`);
+      showToast(`Already uploaded on Account ${chosenSlot}`);
+      return;
     }
 
     patchSlot(chosenSlot, { busy: true, error: null });
     setUploadProgress({ fileName: file.name, uploaded: 0, total: file.size });
     try {
-      const res = await uploadArtifactWithStrategy({
-        primarySlot: chosenSlot,
+      const { token, folderId } = await ensureSlotFolder(chosenSlot);
+      const res = await uploadBinaryResumableToDrive({
+        token,
+        folderId,
         filename: file.name,
         data: file,
         mimeType: file.type || 'application/octet-stream',
-        sha256Hint: sha256,
-        onProgress: (slot, uploaded, total) =>
-          setUploadProgress({
-            fileName: slot === chosenSlot ? file.name : `${file.name} (mirror -> ${slot})`,
-            uploaded,
-            total,
-          }),
+        onProgress: (uploaded, total) => setUploadProgress({ fileName: file.name, uploaded, total }),
       });
-      await refreshDriveSlot(chosenSlot);
-      if (res.backupEntry && !res.backupReused) {
-        await refreshDriveSlot(res.backupEntry.accountSlot);
-      }
-      if (res.backupStatus === 'failed') {
-        patchSlot(chosenSlot, { error: res.message });
-        appendAudit('storage', res.message, 'warn');
-      } else {
-        patchSlot(chosenSlot, { notice: res.message });
-        appendAudit(
-          'storage',
-          `${res.primaryEntry.fileName} -> ${chosenSlot} (${res.primaryEntry.sha256.slice(0, 12)}) [${res.backupStatus}]`
-        );
-      }
-      showToast(
-        res.backupStatus === 'completed'
-          ? `Saved & mirrored (${chosenSlot} + ${res.primaryEntry.backupAccountSlot})`
-          : res.backupStatus === 'needs-second-account'
-            ? `Saved to ${chosenSlot} (needs 2nd acct)`
-            : res.backupStatus === 'failed'
-              ? `Saved to ${chosenSlot} (backup failed)`
-              : `Uploaded to Account ${chosenSlot}`
-      );
+      recordSingleIndexEntry(chosenSlot, res.file, res.sha256);
+      await refreshDriveSlot(chosenSlot, token);
+      patchSlot(chosenSlot, {
+        notice: `Uploaded "${res.file.name}" (${formatGbFromBytes(res.file.sizeBytes)}) to Account ${chosenSlot}.`,
+      });
+      appendAudit('storage', `${res.file.name} -> Account ${chosenSlot} (${res.sha256.slice(0, 12)})`);
+      showToast(`Uploaded to Account ${chosenSlot}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Binary upload failed.';
       patchSlot(chosenSlot, { error: msg });
@@ -537,41 +706,29 @@ export default function App() {
     }
   };
 
-  const getPrimaryConnectedSlot = (): DriveAccountSlot | null =>
-    driveSlots.A.token ? 'A' : driveSlots.B.token ? 'B' : null;
-
+  // Normal action model save — NEVER creates mirror copies
   const handleSaveActionModelToDrive = async (model: SavedActionModel) => {
-    const slot = getPrimaryConnectedSlot();
+    const slot = chooseSingleTargetSlot(model.sizeBytes);
     if (!slot) {
       setActive('storage');
       return;
     }
     patchSlot(slot, { busy: true, error: null });
     try {
+      const { token, folderId } = await ensureSlotFolder(slot);
       const filename = `${slugify(model.name)}-agent.json`;
       const bytes = new TextEncoder().encode(exportActionModelJson(model));
-      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
-      const res = await uploadArtifactWithStrategy({
-        primarySlot: slot,
+      const uploaded = await uploadBinaryResumableToDrive({
+        token,
+        folderId,
         filename,
         data: bytes,
         mimeType: 'application/json',
-        sha256Hint: sha256,
       });
-      await refreshDriveSlot(slot);
-      if (res.backupEntry && !res.backupReused) {
-        await refreshDriveSlot(res.backupEntry.accountSlot);
-      }
-      if (res.backupStatus === 'failed') {
-        patchSlot(slot, { error: res.message });
-      } else {
-        patchSlot(slot, { notice: res.message });
-      }
-      showToast(
-        res.backupStatus === 'completed'
-          ? `Saved & mirrored "${model.name}"`
-          : `Saved "${model.name}" to Account ${slot}`
-      );
+      recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256, model.version, model.id);
+      await refreshDriveSlot(slot, token);
+      patchSlot(slot, { notice: `Saved "${filename}" to Account ${slot} / ModelFoundry.` });
+      showToast(`Saved "${model.name}" to Account ${slot}`);
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Drive upload failed.' });
     } finally {
@@ -579,38 +736,29 @@ export default function App() {
     }
   };
 
+  // Normal text model save — NEVER creates mirror copies
   const handleSaveTextModelToDrive = async (model: SavedModel) => {
-    const slot = getPrimaryConnectedSlot();
+    const slot = chooseSingleTargetSlot(model.sizeBytes);
     if (!slot) {
       setActive('storage');
       return;
     }
     patchSlot(slot, { busy: true, error: null });
     try {
-      const filename = `${slugify(model.name)}-weights.json`;
+      const { token, folderId } = await ensureSlotFolder(slot);
+      const filename = `${slugify(model.name)}-v${model.version ?? 1}-weights.json`;
       const bytes = new TextEncoder().encode(exportJsonWeights(model));
-      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
-      const res = await uploadArtifactWithStrategy({
-        primarySlot: slot,
+      const uploaded = await uploadBinaryResumableToDrive({
+        token,
+        folderId,
         filename,
         data: bytes,
         mimeType: 'application/json',
-        sha256Hint: sha256,
       });
-      await refreshDriveSlot(slot);
-      if (res.backupEntry && !res.backupReused) {
-        await refreshDriveSlot(res.backupEntry.accountSlot);
-      }
-      if (res.backupStatus === 'failed') {
-        patchSlot(slot, { error: res.message });
-      } else {
-        patchSlot(slot, { notice: res.message });
-      }
-      showToast(
-        res.backupStatus === 'completed'
-          ? `Saved & mirrored "${model.name}"`
-          : `Saved "${model.name}" to Account ${slot}`
-      );
+      recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256, model.version ?? 1, model.id);
+      await refreshDriveSlot(slot, token);
+      patchSlot(slot, { notice: `Saved "${filename}" to Account ${slot} / ModelFoundry.` });
+      showToast(`Saved "${model.name}" to Account ${slot}`);
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Drive upload failed.' });
     } finally {
@@ -618,59 +766,40 @@ export default function App() {
     }
   };
 
+  // Sync All — uploads to the selected single account only, NEVER mirrors every model
   const handleSyncAllToDrive = async (slot: DriveAccountSlot) => {
     patchSlot(slot, { busy: true, error: null, notice: null });
     try {
-      let workingIndex = cloudFileIndex;
+      const { token, folderId } = await ensureSlotFolder(slot);
       let count = 0;
-      let mirrored = 0;
-      let backupFailures = 0;
-      let needsSecond = false;
-      const items: Array<{ filename: string; content: string }> = [
-        ...actionModels.map((m) => ({
-          filename: `${slugify(m.name)}-agent.json`,
-          content: exportActionModelJson(m),
-        })),
-        ...models.map((m) => ({
-          filename: `${slugify(m.name)}-weights.json`,
-          content: exportJsonWeights(m),
-        })),
-      ];
       const encoder = new TextEncoder();
-      for (const item of items) {
-        const bytes = encoder.encode(item.content);
-        const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
-        const res = await uploadArtifactWithStrategy({
-          primarySlot: slot,
-          filename: item.filename,
+      for (const m of actionModels) {
+        const bytes = encoder.encode(exportActionModelJson(m));
+        const uploaded = await uploadBinaryResumableToDrive({
+          token,
+          folderId,
+          filename: `${slugify(m.name)}-agent.json`,
           data: bytes,
           mimeType: 'application/json',
-          sha256Hint: sha256,
-          existingIndex: workingIndex,
         });
-        const merged = res.backupEntry ? [res.primaryEntry, res.backupEntry] : [res.primaryEntry];
-        workingIndex = mergeCloudIndexEntries(workingIndex, merged);
+        recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256, m.version, m.id);
         count++;
-        if (res.backupStatus === 'completed') mirrored++;
-        if (res.backupStatus === 'failed') backupFailures++;
-        if (res.backupStatus === 'needs-second-account') needsSecond = true;
       }
-      await refreshDriveSlot(slot);
-      if (mirrored > 0) {
-        const other: DriveAccountSlot = slot === 'A' ? 'B' : 'A';
-        if (driveSlots[other].token) await refreshDriveSlot(other);
+      for (const m of models) {
+        const bytes = encoder.encode(exportJsonWeights(m));
+        const uploaded = await uploadBinaryResumableToDrive({
+          token,
+          folderId,
+          filename: `${slugify(m.name)}-v${m.version ?? 1}-weights.json`,
+          data: bytes,
+          mimeType: 'application/json',
+        });
+        recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256, m.version ?? 1, m.id);
+        count++;
       }
-      const msg =
-        strategy === 'mirror-backup'
-          ? needsSecond
-            ? `Synced ${count} model(s) to Account ${slot}. Connect Account ${slot === 'A' ? 'B' : 'A'} to mirror backups.`
-            : backupFailures > 0
-              ? `Synced ${count} model(s) to Account ${slot} (${mirrored} mirrored, ${backupFailures} backup failed).`
-              : `Synced & verified mirror for ${mirrored}/${count} model(s) across Account A & B.`
-          : `Synced ${count} model(s) to Account ${slot}.`;
-      if (backupFailures > 0) patchSlot(slot, { error: msg });
-      else patchSlot(slot, { notice: msg });
-      appendAudit('storage', msg, backupFailures > 0 ? 'warn' : 'info');
+      await refreshDriveSlot(slot, token);
+      patchSlot(slot, { notice: `Synced ${count} model(s) to Account ${slot}.` });
+      appendAudit('storage', `Synced ${count} models to Account ${slot}`);
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Sync failed.' });
     } finally {
@@ -678,32 +807,27 @@ export default function App() {
     }
   };
 
+  // Dataset corpus upload — single account only, NEVER creates mirror copies
   const handleUploadFactsToDrive = async (slot: DriveAccountSlot) => {
     patchSlot(slot, { busy: true, error: null });
     try {
+      const { token, folderId } = await ensureSlotFolder(slot);
       const jsonl = facts
         .filter((f) => f.approved && f.status !== 'conflict')
         .map((f) => JSON.stringify({ topic: f.topic, statement: f.statement, confidence: f.confidence }))
         .join('\n');
       const filename = `verified-corpus-${new Date().toISOString().slice(0, 10)}.jsonl`;
       const bytes = new TextEncoder().encode(jsonl);
-      const sha256 = await computeSha256Hex(bytes.buffer as ArrayBuffer);
-      const res = await uploadArtifactWithStrategy({
-        primarySlot: slot,
+      const uploaded = await uploadBinaryResumableToDrive({
+        token,
+        folderId,
         filename,
         data: bytes,
         mimeType: 'application/x-ndjson',
-        sha256Hint: sha256,
       });
-      await refreshDriveSlot(slot);
-      if (res.backupEntry && !res.backupReused) {
-        await refreshDriveSlot(res.backupEntry.accountSlot);
-      }
-      if (res.backupStatus === 'failed') {
-        patchSlot(slot, { error: res.message });
-      } else {
-        patchSlot(slot, { notice: res.message });
-      }
+      recordSingleIndexEntry(slot, uploaded.file, uploaded.sha256);
+      await refreshDriveSlot(slot, token);
+      patchSlot(slot, { notice: `Uploaded "${filename}" to Account ${slot}.` });
     } catch (err) {
       patchSlot(slot, { error: err instanceof Error ? err.message : 'Dataset upload failed.' });
     } finally {
@@ -862,11 +986,15 @@ export default function App() {
         if (Array.isArray(saved.notes)) setNotes(saved.notes);
         if (Array.isArray(saved.actionLogs)) setActionLogs(saved.actionLogs);
         if (Array.isArray(saved.cloudFileIndex)) setCloudFileIndex(saved.cloudFileIndex);
+        if (Array.isArray(saved.datasetManifests)) setDatasetManifests(saved.datasetManifests);
+        if (Array.isArray(saved.modelBackups)) setModelBackups(saved.modelBackups);
         if (Array.isArray(saved.ragChunks)) setRagChunks(saved.ragChunks);
         if (Array.isArray(saved.conversationMemory)) setConversationMemory(saved.conversationMemory);
         if (Array.isArray(saved.modelRegistry)) setModelRegistry(saved.modelRegistry);
         if (Array.isArray(saved.auditLogs)) setAuditLogs(saved.auditLogs);
         if (Array.isArray(saved.agentPlans)) setAgentPlans(saved.agentPlans);
+        if (saved.multimodalArtifacts) setMultimodalArtifacts(saved.multimodalArtifacts);
+        if (typeof saved.bpeTokenizerArtifact === 'string') setBpeTokenizerArtifact(saved.bpeTokenizerArtifact);
       }
       setHydrated(true);
     });
@@ -886,15 +1014,20 @@ export default function App() {
       notes,
       actionLogs,
       cloudFileIndex,
+      datasetManifests,
+      modelBackups,
       ragChunks,
       conversationMemory,
       modelRegistry,
       auditLogs,
       agentPlans,
+      multimodalArtifacts,
+      bpeTokenizerArtifact,
     });
   }, [
     hydrated, accounts, strategy, shards, facts, models, actionModels, tasks, notes,
-    actionLogs, cloudFileIndex, ragChunks, conversationMemory, modelRegistry, auditLogs, agentPlans,
+    actionLogs, cloudFileIndex, datasetManifests, modelBackups, ragChunks, conversationMemory,
+    modelRegistry, auditLogs, agentPlans, multimodalArtifacts, bpeTokenizerArtifact,
   ]);
 
   const recordShardForFacts = (topic: string, newFacts: VerifiedFact[]) => {
@@ -1043,9 +1176,15 @@ export default function App() {
     setAutoLoopLatestModel(null);
 
     let workingFacts = [...facts];
-    let existingModel = cfg.baseModelId ? models.find((m) => m.id === cfg.baseModelId) ?? null : null;
-    let currentWeakTokens: string[] = existingModel?.weakTokens ?? [];
-    let prevValLoss: number | null = existingModel && typeof existingModel.valLoss === 'number' ? existingModel.valLoss : null;
+    const baseModel = cfg.baseModelId ? models.find((m) => m.id === cfg.baseModelId) ?? null : null;
+    // Always preserve the previous model version untouched by creating a new model ID for upgrades
+    const upgradeRunId = baseModel
+      ? `model_upg_${Date.now()}`
+      : `model_auto_${Date.now()}`;
+    const upgradeTargetVersion = baseModel ? (baseModel.version ?? 1) + 1 : 1;
+    let existingModel: SavedModel | null = baseModel;
+    let currentWeakTokens: string[] = baseModel?.weakTokens ?? [];
+    let prevValLoss: number | null = baseModel && typeof baseModel.valLoss === 'number' ? baseModel.valLoss : null;
     let globalStep = 0;
     const runLossPoints: LossPoint[] = [];
 
@@ -1122,17 +1261,18 @@ export default function App() {
         const weights = engine.serializeWeights(4);
         const tokJson = engine.tokenizer.toJSON();
         const savedModel: SavedModel = {
-          id: existingModel ? existingModel.id : `model_auto_${Date.now()}`,
-          name: existingModel ? existingModel.name : `${cfg.topic} Self-Improving AI`,
+          id: upgradeRunId,
+          parentModelId: baseModel?.id,
+          name: baseModel ? baseModel.name : `${cfg.topic} Self-Improving AI`,
           topic: cfg.topic, architecture: engine.architecture, parameterCount: engine.getParameterCount(),
           vocabSize: engine.vocabSize, contextLen: engine.contextLen, embedDim: engine.embedDim, hiddenDim: engine.hiddenDim,
           finalLoss: Number(lastTrainLoss.toFixed(4)), finalPerplexity: Number(Math.exp(Math.min(10, lastTrainLoss)).toFixed(2)),
           trainingSteps: (existingModel?.trainingSteps ?? 0) + roundSteps, epochsCompleted: (existingModel?.epochsCompleted ?? 0) + cfg.epochsPerRound,
           datasetFactCount: corpus.factCount, datasetWordCount: corpus.wordCount, sizeBytes: estimateBytes(weights) + estimateBytes(tokJson),
-          assignedAccountId: existingModel?.assignedAccountId || accounts[0]?.id || '', createdAt: new Date().toISOString(),
+          assignedAccountId: baseModel?.assignedAccountId || accounts[0]?.id || '', createdAt: new Date().toISOString(),
           lossHistory: [...(existingModel?.lossHistory ?? []), ...runLossPoints].slice(-180),
           sampleOutputs: [sampleOutput, ...(existingModel?.sampleOutputs ?? [])].slice(0, 4),
-          tokenizer: tokJson, weights, citations: corpus.citations, version: existingModel ? (existingModel.version ?? 1) + 1 : 1,
+          tokenizer: tokJson, weights, citations: corpus.citations, version: upgradeTargetVersion,
           valLoss: lastEval.valLoss, valPerplexity: lastEval.valPerplexity, top1Accuracy: lastEval.top1Accuracy, top5Accuracy: lastEval.top5Accuracy,
           trainSampleCount: lastEval.trainSampleCount, valSampleCount: lastEval.valSampleCount, weakTokens: lastEval.weakTokens,
           roundHistory: [...(existingModel?.roundHistory ?? []), { round, focusQuery, newFactsAdded, totalFacts: corpus.factCount, totalWords: corpus.wordCount, trainLoss: Number(lastTrainLoss.toFixed(4)), valLoss: lastEval.valLoss, valPerplexity: lastEval.valPerplexity, top1Accuracy: lastEval.top1Accuracy, top5Accuracy: lastEval.top5Accuracy, weakTokens: lastEval.weakTokens, deltaValLoss, sampleOutput, timestamp: new Date().toISOString() }],
@@ -1180,13 +1320,58 @@ export default function App() {
     showToast(`Evaluated ${entry.name}: ${report.qualityScore}/100`);
   };
 
+  const handleSaveMultimodalArtifact = (
+    modality: keyof PersistedMultimodalArtifacts,
+    item: PersistedMultimodalItem
+  ) => {
+    setMultimodalArtifacts((prev) => ({
+      ...prev,
+      [modality]: [item, ...(prev[modality] ?? []).filter((x) => x.id !== item.id)].slice(0, 20),
+    }));
+    appendAudit('system', `Saved ${modality} checkpoint: ${item.name}`);
+  };
+
+  const handleDeleteMultimodalArtifact = (
+    modality: keyof PersistedMultimodalArtifacts,
+    id: string
+  ) => {
+    setMultimodalArtifacts((prev) => ({
+      ...prev,
+      [modality]: (prev[modality] ?? []).filter((x) => x.id !== id),
+    }));
+    setModelRegistry((prev) => prev.filter((r) => r.id !== id));
+    appendAudit('system', `Deleted ${modality} artifact: ${id}`);
+  };
+
+  const handleDeleteTextModel = (id: string) => {
+    const cleaned = cleanupAfterModelDelete(models, id, selectedKind === 'text' ? selectedId : null, modelRegistry);
+    setModels(cleaned.nextItems);
+    setModelRegistry((prev) => prev.filter((r) => r.id !== id));
+    if (selectedKind === 'text' && selectedId === id) {
+      setSelectedId(cleaned.nextSelectedId);
+    }
+    appendAudit('system', `Deleted text model ${id}`);
+  };
+
+  const handleDeleteActionModel = (id: string) => {
+    const cleaned = cleanupAfterModelDelete(actionModels, id, selectedKind === 'action' ? selectedId : null, modelRegistry);
+    setActionModels(cleaned.nextItems);
+    setModelRegistry((prev) => prev.filter((r) => r.id !== id));
+    if (selectedKind === 'action' && selectedId === id) {
+      setSelectedId(cleaned.nextSelectedId);
+    }
+    appendAudit('system', `Deleted action model ${id}`);
+  };
+
   const handleExportWorkspaceBackup = (): string => {
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        schemaVersion: 2,
+        schemaVersion: 3,
         accounts, strategy, shards, facts, models, actionModels, tasks, notes,
-        cloudFileIndex, ragChunks, conversationMemory, modelRegistry, auditLogs, agentPlans,
+        actionLogs, cloudFileIndex, datasetManifests, modelBackups,
+        ragChunks, conversationMemory, modelRegistry, auditLogs, agentPlans,
+        multimodalArtifacts, bpeTokenizerArtifact,
       },
       null,
       2
@@ -1196,12 +1381,30 @@ export default function App() {
   const handleRestoreWorkspaceBackup = (json: string) => {
     const parsed = JSON.parse(json) as Partial<Record<string, unknown>>;
     if (!parsed || typeof parsed !== 'object') throw new Error('Invalid backup JSON format.');
+    if (Array.isArray(parsed.accounts)) setAccounts(parsed.accounts as StorageAccount[]);
+    if (parsed.strategy === 'fill-primary' || parsed.strategy === 'auto-shard') setStrategy(parsed.strategy);
+    if (Array.isArray(parsed.shards)) setShards(parsed.shards as DatasetShard[]);
     if (Array.isArray(parsed.facts)) setFacts(parsed.facts as VerifiedFact[]);
+    if (Array.isArray(parsed.models)) setModels(parsed.models as SavedModel[]);
+    if (Array.isArray(parsed.actionModels)) setActionModels(parsed.actionModels as SavedActionModel[]);
+    if (Array.isArray(parsed.tasks)) setTasks(parsed.tasks as WorkspaceTask[]);
+    if (Array.isArray(parsed.notes)) setNotes(parsed.notes as WorkspaceNote[]);
+    if (Array.isArray(parsed.actionLogs)) setActionLogs(parsed.actionLogs as ActionLogEntry[]);
     if (Array.isArray(parsed.cloudFileIndex)) setCloudFileIndex(parsed.cloudFileIndex as CloudFileIndexEntry[]);
+    if (Array.isArray(parsed.datasetManifests)) setDatasetManifests(parsed.datasetManifests as DatasetShardManifest[]);
+    if (Array.isArray(parsed.modelBackups)) setModelBackups(parsed.modelBackups as ModelBackupRecord[]);
     if (Array.isArray(parsed.ragChunks)) setRagChunks(parsed.ragChunks as MemoryChunk[]);
+    if (Array.isArray(parsed.conversationMemory)) setConversationMemory(parsed.conversationMemory as ConversationTurn[]);
     if (Array.isArray(parsed.modelRegistry)) setModelRegistry(parsed.modelRegistry as ModelRegistryEntry[]);
     if (Array.isArray(parsed.auditLogs)) setAuditLogs(parsed.auditLogs as AuditLogEntry[]);
-    appendAudit('system', 'Metadata restored from JSON backup');
+    if (Array.isArray(parsed.agentPlans)) setAgentPlans(parsed.agentPlans as AgentPlan[]);
+    if (parsed.multimodalArtifacts && typeof parsed.multimodalArtifacts === 'object') {
+      setMultimodalArtifacts(parsed.multimodalArtifacts as PersistedMultimodalArtifacts);
+    }
+    if (typeof parsed.bpeTokenizerArtifact === 'string' || parsed.bpeTokenizerArtifact === null) {
+      setBpeTokenizerArtifact(parsed.bpeTokenizerArtifact);
+    }
+    appendAudit('system', 'Full workspace metadata restored from JSON backup');
   };
 
   const handleIndexCleanDocsToRag = (cleanDocs: Array<{ id: string; topic: string; sourceLabel: string; cleanText: string }>) => {
@@ -1326,10 +1529,10 @@ export default function App() {
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
                 <p className="text-[11px] font-medium text-slate-500">Registered Models</p>
                 <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                  {models.length + actionModels.length}
+                  {models.length + actionModels.length + multimodalArtifacts.image.length + multimodalArtifacts.audio.length + multimodalArtifacts.video.length + multimodalArtifacts.multimodal.length}
                 </p>
                 <p className="text-[11px] text-slate-500">
-                  {models.length} text · {actionModels.length} action
+                  {models.length} text · {actionModels.length} action · {multimodalArtifacts.image.length + multimodalArtifacts.audio.length + multimodalArtifacts.video.length + multimodalArtifacts.multimodal.length} mm
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
@@ -1413,11 +1616,35 @@ export default function App() {
           </div>
         )}
 
+        {active === 'pipeline' && (
+          <GuidedPipelineView
+            facts={facts}
+            textModels={models}
+            actionModels={actionModels}
+            multimodalArtifacts={multimodalArtifacts}
+            collectedMediaPack={collectedMediaPack}
+            modelBackups={modelBackups}
+            driveConnectedCount={connectedDriveCount}
+            hasWorkerUrl={Boolean(sharedWorkerUrl.trim())}
+            onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
+            onNavigate={(section, opts) => {
+              if (opts?.trainSub) setTrainSubView(opts.trainSub);
+              if (opts?.createMode) setCreateInitialMode(opts.createMode);
+              if (opts?.improveId !== undefined) setImproveModelId(opts.improveId);
+              if (opts?.selectedId) setSelectedId(opts.selectedId);
+              if (opts?.selectedKind) setSelectedKind(opts.selectedKind);
+              setActive(section);
+            }}
+          />
+        )}
+
         {active === 'studio' && (
           <ModelStudioView
             facts={facts}
             archConfig={archConfig}
             selectedGpuId={selectedGpuId}
+            savedBpeTokenizerJson={bpeTokenizerArtifact}
+            onSaveBpeTokenizer={setBpeTokenizerArtifact}
             onChangeArchConfig={setArchConfig}
             onChangeGpuId={setSelectedGpuId}
             onOpenTrainer={() => {
@@ -1481,6 +1708,15 @@ export default function App() {
                 }}
                 onOpenAdvancedTextTrainer={() => setTrainSubView('advanced')}
                 onQuickCollectForGpu={handleQuickCollectForGpu}
+                driveConnectedCount={connectedDriveCount}
+                onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
+                sharedWorkerUrl={sharedWorkerUrl}
+                sharedWorkerToken={sharedWorkerToken}
+                onChangeSharedWorkerUrl={setSharedWorkerUrl}
+                onChangeSharedWorkerToken={setSharedWorkerToken}
+                persistedMultimodalArtifacts={multimodalArtifacts}
+                onSaveMultimodalArtifact={handleSaveMultimodalArtifact}
+                collectedMediaPack={collectedMediaPack}
               />
             )}
 
@@ -1496,8 +1732,8 @@ export default function App() {
                 notes={notes}
                 onSelect={(id, kind) => { setSelectedId(id); setSelectedKind(kind); }}
                 onExecuteAction={handleExecuteAction}
-                onDeleteActionModel={(id) => setActionModels((prev) => prev.filter((m) => m.id !== id))}
-                onDeleteTextModel={(id) => setModels((prev) => prev.filter((m) => m.id !== id))}
+                onDeleteActionModel={handleDeleteActionModel}
+                onDeleteTextModel={handleDeleteTextModel}
                 onToggleTask={(id) => setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t)))}
                 onDeleteTask={(id) => setTasks((prev) => prev.filter((t) => t.id !== id))}
                 onDeleteNote={(id) => setNotes((prev) => prev.filter((n) => n.id !== id))}
@@ -1578,10 +1814,17 @@ export default function App() {
           <RegistryEvalView
             textModels={models}
             actionModels={actionModels}
+            multimodalArtifacts={multimodalArtifacts}
             registryEntries={modelRegistry}
             onSaveEvalReport={handleSaveEvalReport}
-            onDeleteTextModel={(id) => setModels((prev) => prev.filter((m) => m.id !== id))}
-            onDeleteActionModel={(id) => setActionModels((prev) => prev.filter((m) => m.id !== id))}
+            onDeleteTextModel={handleDeleteTextModel}
+            onDeleteActionModel={handleDeleteActionModel}
+            onDeleteMultimodalArtifact={handleDeleteMultimodalArtifact}
+            onOpenMultimodal={() => {
+              setCreateInitialMode('multimodal');
+              setTrainSubView('create');
+              setActive('train');
+            }}
             onOpenRun={(id, kind) => {
               setSelectedId(id);
               setSelectedKind(kind);
@@ -1606,6 +1849,20 @@ export default function App() {
             onAddNote={(text) => setNotes((prev) => [{ id: `note_${Date.now()}`, text, createdAt: new Date().toISOString() }, ...prev])}
             taskTextsSnapshot={() => tasksRef.current.map((t) => t.text)}
             noteTextsSnapshot={() => notesRef.current.map((n) => n.text)}
+            sharedWorkerUrl={sharedWorkerUrl}
+            sharedWorkerToken={sharedWorkerToken}
+            onChangeSharedWorkerUrl={setSharedWorkerUrl}
+            onChangeSharedWorkerToken={setSharedWorkerToken}
+            savedTextModels={models}
+            collectedMediaPack={collectedMediaPack}
+            onUpdateMediaPack={setCollectedMediaPack}
+            onQuickCollectText={handleQuickCollectForGpu}
+            onSaveMultimodalArtifact={handleSaveMultimodalArtifact}
+            onOpenMultimodalLab={() => {
+              setCreateInitialMode('multimodal');
+              setTrainSubView('create');
+              setActive('train');
+            }}
           />
         )}
 
@@ -1619,6 +1876,9 @@ export default function App() {
             driveA={toDriveViewState('A')}
             driveB={toDriveViewState('B')}
             cloudFileIndex={cloudFileIndex}
+            datasetManifests={datasetManifests}
+            modelBackups={modelBackups}
+            shardProgress={shardProgress}
             uploadPreference={uploadPreference}
             uploadProgress={uploadProgress}
             onChangeUploadPreference={setUploadPreference}
@@ -1628,7 +1888,9 @@ export default function App() {
             onSyncAllToDrive={handleSyncAllToDrive}
             onUploadFactsToDrive={handleUploadFactsToDrive}
             onUploadBinaryFile={handleUploadBinaryFile}
-            onRetryMirrorBackup={handleRetryMirrorBackup}
+            onShardedDatasetUpload={(file, size) => handleShardedDatasetUpload(file, size)}
+            onRetryDatasetManifest={handleRetryDatasetManifest}
+            onReconstructDataset={handleReconstructDataset}
             onDownloadDriveFile={handleDownloadDriveFile}
             onImportDriveModel={handleImportDriveModel}
             onImportDriveDataset={handleImportDriveDataset}

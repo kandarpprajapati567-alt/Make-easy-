@@ -832,3 +832,62 @@ export function generateColabNotebook(): string {
 
   return JSON.stringify(notebook, null, 2);
 }
+
+export interface WorkerCapabilitiesResponse {
+  workerVersion: string;
+  device: string;
+  gpuName?: string;
+  vramGb?: number | null;
+  vramFreeGb?: number | null;
+  supportsBf16?: boolean;
+  modalities: Record<string, { supported: boolean; engines: string[]; [k: string]: unknown }>;
+  packages: Record<string, boolean>;
+}
+
+export async function fetchWorkerCapabilities(
+  baseUrl: string,
+  token: string
+): Promise<WorkerCapabilitiesResponse> {
+  const clean = normalizeUrl(baseUrl);
+  if (!isSafeWorkerUrl(clean)) throw new Error('Unsafe worker URL. Use localhost HTTP or HTTPS.');
+  const res = await fetch(`${clean}/capabilities`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) throw new Error(`Capabilities check failed (HTTP ${res.status}).`);
+  return (await res.json()) as WorkerCapabilitiesResponse;
+}
+
+export async function submitMultimodalGpuJob(
+  baseUrl: string,
+  token: string,
+  payload: {
+    modality: 'image' | 'audio' | 'video' | 'multimodal';
+    task?: string;
+    jobName: string;
+    epochs: number;
+    learningRate: number;
+    batchSize: number;
+    numClasses?: number;
+    embedDim?: number;
+    imageSize?: number;
+    numFrames?: number;
+    melBands?: number;
+    hfModelId?: string;
+  }
+): Promise<{ jobId: string; status: string; modality: string }> {
+  const clean = normalizeUrl(baseUrl);
+  if (!isSafeWorkerUrl(clean)) throw new Error('Unsafe worker URL. Use localhost HTTP or HTTPS.');
+  const res = await fetch(`${clean}/multimodal/train`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Multimodal job failed (HTTP ${res.status}): ${body.slice(0, 160)}`);
+  }
+  return (await res.json()) as { jobId: string; status: string; modality: string };
+}

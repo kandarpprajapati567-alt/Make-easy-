@@ -8,6 +8,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Square,
   Terminal,
@@ -59,6 +60,7 @@ import {
 } from '../lib/experimentTracker';
 import { downloadTextFile } from '../lib/exporters';
 import { buildTrainingCorpus } from '../lib/verifier';
+import type { ModelBackupRecord } from '../lib/mirrorBackup';
 import { LossChart } from './LossChart';
 import {
   AdvancedMiniGptPanel,
@@ -97,6 +99,12 @@ interface AutoLoopStudioProps {
     topic: string,
     language: string
   ) => Promise<{ added: number; totalApproved: number; totalWords: number }>;
+  driveConnectedCount?: number;
+  onBackupModelBeforeUpgrade?: (model: SavedModel) => Promise<ModelBackupRecord>;
+  sharedWorkerUrl?: string;
+  sharedWorkerToken?: string;
+  onChangeSharedWorkerUrl?: (url: string) => void;
+  onChangeSharedWorkerToken?: (token: string) => void;
 }
 
 export function AutoLoopStudio({
@@ -116,6 +124,12 @@ export function AutoLoopStudio({
   onGoToRun,
   onOpenAdvancedTextTrainer,
   onQuickCollectForGpu,
+  driveConnectedCount = 0,
+  onBackupModelBeforeUpgrade,
+  sharedWorkerUrl,
+  sharedWorkerToken,
+  onChangeSharedWorkerUrl,
+  onChangeSharedWorkerToken,
 }: AutoLoopStudioProps) {
   const [subMode, setSubMode] = useState<'auto-loop' | 'gpu-worker'>('auto-loop');
   const [topic, setTopic] = useState('Solar Energy');
@@ -123,13 +137,21 @@ export function AutoLoopStudio({
   const [architecture, setArchitecture] = useState<ArchitectureType>('transformer');
   const [baseModelId, setBaseModelId] = useState<string>(initialBaseModelId || '');
   const [epochsPerRound, setEpochsPerRound] = useState(6);
+  // Explicit model-upgrade-only backup state (unchecked by default; never triggers for new models)
+  const [backupBeforeUpgrade, setBackupBeforeUpgrade] = useState(false);
+  const [backingUpUpgrade, setBackingUpUpgrade] = useState(false);
+  const [upgradeBackupFailure, setUpgradeBackupFailure] = useState<{
+    record: ModelBackupRecord;
+    pendingCfg: AutoLoopRunConfig;
+  } | null>(null);
+  const [lastVerifiedBackup, setLastVerifiedBackup] = useState<ModelBackupRecord | null>(null);
 
   // Persistent GPU / Google Colab connection (survives refreshes & tab switches)
   const STORAGE_WORKER_KEY = 'mf_gpu_worker_url_v1';
   const STORAGE_JOB_KEY = 'mf_gpu_last_job_v1';
   const STORAGE_PRESET_KEY = 'mf_gpu_preset_v1';
 
-  const [workerUrl, setWorkerUrl] = useState(() => {
+  const [localWorkerUrl, setLocalWorkerUrl] = useState(() => {
     try {
       return localStorage.getItem(STORAGE_WORKER_KEY) || 'http://localhost:8787';
     } catch {
@@ -137,7 +159,11 @@ export function AutoLoopStudio({
     }
   });
   // Worker Bearer token stays strictly in JS memory (never localStorage)
-  const [workerToken, setWorkerToken] = useState('');
+  const [localWorkerToken, setLocalWorkerToken] = useState('');
+  const workerUrl = sharedWorkerUrl ?? localWorkerUrl;
+  const setWorkerUrl = onChangeSharedWorkerUrl ?? setLocalWorkerUrl;
+  const workerToken = sharedWorkerToken ?? localWorkerToken;
+  const setWorkerToken = onChangeSharedWorkerToken ?? setLocalWorkerToken;
   const [useModernGpt, setUseModernGpt] = useState(true);
   const [useQlora, setUseQlora] = useState(true);
   const [miniGptCfg, setMiniGptCfg] = useState<MiniGptTrainConfig>(DEFAULT_MINIGPT_TRAIN_CONFIG);
@@ -258,8 +284,45 @@ export function AutoLoopStudio({
   });
 
   useEffect(() => {
-    if (initialBaseModelId) setBaseModelId(initialBaseModelId);
+    if (initialBaseModelId) {
+      setBaseModelId(initialBaseModelId);
+      setUpgradeBackupFailure(null);
+    }
   }, [initialBaseModelId]);
+
+  const selectedUpgradeModel = baseModelId
+    ? savedTextModels.find((m) => m.id === baseModelId) ?? null
+    : null;
+
+  const runUpgradeWithOptionalBackup = async (cfg: AutoLoopRunConfig, skipBackup = false) => {
+    setUpgradeBackupFailure(null);
+    setLastVerifiedBackup(null);
+
+    if (!cfg.baseModelId || !backupBeforeUpgrade || skipBackup || !onBackupModelBeforeUpgrade) {
+      onStartAutoLoop(cfg);
+      return;
+    }
+
+    const target = savedTextModels.find((m) => m.id === cfg.baseModelId);
+    if (!target) {
+      onStartAutoLoop(cfg);
+      return;
+    }
+
+    setBackingUpUpgrade(true);
+    try {
+      const record = await onBackupModelBeforeUpgrade(target);
+      if (record.status === 'completed') {
+        setLastVerifiedBackup(record);
+        onStartAutoLoop(cfg);
+      } else {
+        // Block automatic upgrade until user explicitly decides to retry or proceed without backup
+        setUpgradeBackupFailure({ record, pendingCfg: cfg });
+      }
+    } finally {
+      setBackingUpUpgrade(false);
+    }
+  };
 
   useEffect(() => {
     try {
@@ -690,8 +753,8 @@ export function AutoLoopStudio({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (topic.trim().length < 2 || running) return;
-              onStartAutoLoop({
+              if (topic.trim().length < 2 || running || backingUpUpgrade) return;
+              void runUpgradeWithOptionalBackup({
                 topic: topic.trim(),
                 rounds,
                 architecture,
@@ -710,18 +773,29 @@ export function AutoLoopStudio({
                 type="text"
                 value={topic}
                 onChange={(e) => setTopic(e.target.value)}
-                disabled={running}
+                disabled={running || backingUpUpgrade}
                 placeholder="Topic in English or Hindi (e.g. Solar Energy)..."
                 className="flex-1 rounded-lg border border-slate-300 px-4 py-2.5 text-sm text-slate-900 focus:border-blue-600"
               />
               {!running ? (
                 <button
                   type="submit"
-                  disabled={topic.trim().length < 2}
+                  disabled={topic.trim().length < 2 || backingUpUpgrade}
                   className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <Play className="h-4 w-4" aria-hidden="true" />
-                  Start Live Auto-Train
+                  {backingUpUpgrade ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      Backing Up &amp; Verifying...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-4 w-4" aria-hidden="true" />
+                      {selectedUpgradeModel
+                        ? `Upgrade to v${(selectedUpgradeModel.version ?? 1) + 1}`
+                        : 'Start Live Auto-Train'}
+                    </>
+                  )}
                 </button>
               ) : (
                 <button
@@ -802,6 +876,85 @@ export function AutoLoopStudio({
                 />
               </div>
             </div>
+
+            {/* Backup control appears ONLY when upgrading an existing model */}
+            {selectedUpgradeModel && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3.5 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0" aria-hidden="true" />
+                    <span className="font-bold text-slate-900">
+                      Upgrading: {selectedUpgradeModel.name}
+                    </span>
+                    <span className="font-mono text-[11px] text-blue-800">
+                      v{selectedUpgradeModel.version ?? 1} → v{(selectedUpgradeModel.version ?? 1) + 1}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-600">
+                    Previous version v{selectedUpgradeModel.version ?? 1} stays preserved
+                  </span>
+                </div>
+
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={backupBeforeUpgrade}
+                    disabled={running || backingUpUpgrade}
+                    onChange={(e) => {
+                      setBackupBeforeUpgrade(e.target.checked);
+                      setUpgradeBackupFailure(null);
+                    }}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <span>
+                    <strong className="text-slate-900">Backup before upgrade</strong> — Save a complete
+                    recoverable copy of v{selectedUpgradeModel.version ?? 1} to Drive Account A and a
+                    SHA-256 verified duplicate to Account B before training starts.
+                    {driveConnectedCount < 2 && (
+                      <span className="block text-[11px] text-amber-700 mt-0.5">
+                        {driveConnectedCount === 0
+                          ? 'No Google Drive accounts connected yet — connect Account A & B in Cloud Storage first.'
+                          : 'Only 1 Google Drive account connected — connect the second account for a verified duplicate.'}
+                      </span>
+                    )}
+                  </span>
+                </label>
+
+                {lastVerifiedBackup && (
+                  <p role="status" className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                    Verified backup saved: {lastVerifiedBackup.modelName} v{lastVerifiedBackup.modelVersion}{' '}
+                    ({lastVerifiedBackup.primaryAccountSlot} + {lastVerifiedBackup.backupAccountSlot}) ·{' '}
+                    SHA-256 {lastVerifiedBackup.sha256.slice(0, 12)}…
+                  </p>
+                )}
+
+                {upgradeBackupFailure && (
+                  <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 space-y-2 text-red-900">
+                    <p className="font-semibold flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      Upgrade paused — backup could not be verified
+                    </p>
+                    <p className="text-[11px]">{upgradeBackupFailure.record.error}</p>
+                    <div className="flex flex-wrap gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => void runUpgradeWithOptionalBackup(upgradeBackupFailure.pendingCfg, false)}
+                        className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+                      >
+                        Retry Backup
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runUpgradeWithOptionalBackup(upgradeBackupFailure.pendingCfg, true)}
+                        className="rounded-lg border border-red-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-red-800 hover:bg-red-100"
+                      >
+                        Proceed Without Backup
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
               <span>Quick topics:</span>

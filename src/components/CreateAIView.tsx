@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   Edit3,
+  Layers,
   Loader2,
   MessageSquareText,
   Play,
@@ -30,12 +31,16 @@ import {
 } from '../lib/actionEngine';
 import { LossChart } from './LossChart';
 import { AutoLoopStudio, type AutoLoopRunConfig } from './AutoLoopStudio';
+import { MultimodalStudioView } from './MultimodalStudioView';
+import type { ModelBackupRecord } from '../lib/mirrorBackup';
+import type { PersistedMultimodalArtifacts, PersistedMultimodalItem } from '../lib/storageDb';
+import type { CollectedMediaPack } from '../lib/parallelAgentWorkflow';
 
 interface CreateAIViewProps {
   accounts: StorageAccount[];
   facts: VerifiedFact[];
   savedTextModels: SavedModel[];
-  initialMode?: 'action' | 'text';
+  initialMode?: 'action' | 'text' | 'multimodal';
   initialImproveModelId?: string | null;
   autoLoopRunning: boolean;
   autoLoopProgress: number;
@@ -53,6 +58,15 @@ interface CreateAIViewProps {
     topic: string,
     language: string
   ) => Promise<{ added: number; totalApproved: number; totalWords: number }>;
+  driveConnectedCount?: number;
+  onBackupModelBeforeUpgrade?: (model: SavedModel) => Promise<ModelBackupRecord>;
+  sharedWorkerUrl?: string;
+  sharedWorkerToken?: string;
+  onChangeSharedWorkerUrl?: (url: string) => void;
+  onChangeSharedWorkerToken?: (token: string) => void;
+  persistedMultimodalArtifacts?: PersistedMultimodalArtifacts;
+  onSaveMultimodalArtifact?: (modality: keyof PersistedMultimodalArtifacts, item: PersistedMultimodalItem) => void;
+  collectedMediaPack?: CollectedMediaPack | null;
 }
 
 export function CreateAIView({
@@ -74,8 +88,17 @@ export function CreateAIView({
   onGoToRun,
   onOpenAdvancedTextTrainer,
   onQuickCollectForGpu,
+  driveConnectedCount = 0,
+  onBackupModelBeforeUpgrade,
+  sharedWorkerUrl,
+  sharedWorkerToken,
+  onChangeSharedWorkerUrl,
+  onChangeSharedWorkerToken,
+  persistedMultimodalArtifacts,
+  onSaveMultimodalArtifact,
+  collectedMediaPack,
 }: CreateAIViewProps) {
-  const [mode, setMode] = useState<'action' | 'text'>(initialMode);
+  const [mode, setMode] = useState<'action' | 'text' | 'multimodal'>(initialMode);
 
   useEffect(() => {
     setMode(initialMode);
@@ -201,13 +224,13 @@ export function CreateAIView({
         </p>
       </div>
 
-      {/* Big Simple 2-Choice Mode Selector */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      {/* Big Simple 3-Choice Modality Selector */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <button
           type="button"
           onClick={() => setMode('text')}
           aria-pressed={mode === 'text'}
-          className={`text-left rounded-xl border p-5 transition-colors flex items-start gap-4 ${
+          className={`text-left rounded-xl border p-5 transition-colors flex items-start gap-3.5 ${
             mode === 'text'
               ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
               : 'border-slate-200 bg-white hover:border-slate-300'
@@ -220,11 +243,35 @@ export function CreateAIView({
           >
             <MessageSquareText className="h-5 w-5" aria-hidden="true" />
           </span>
-          <div>
-            <p className="text-base font-bold text-slate-900">Self-Improving Text AI &amp; GPU</p>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900">Text AI &amp; Colab GPU</p>
             <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              Live autonomous Collect → Verify → Train → Test → Improve loop with Hindi/Unicode
-              support, real validation loss, and one-command PyTorch/LoRA GPU runner.
+              MiniGPT/ModernGPT v3, Hindi BPE, LoRA/QLoRA &amp; self-improving Auto-Loop.
+            </p>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMode('multimodal')}
+          aria-pressed={mode === 'multimodal'}
+          className={`text-left rounded-xl border p-5 transition-colors flex items-start gap-3.5 ${
+            mode === 'multimodal'
+              ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
+              : 'border-slate-200 bg-white hover:border-slate-300'
+          }`}
+        >
+          <span
+            className={`h-10 w-10 rounded-lg flex items-center justify-center shrink-0 ${
+              mode === 'multimodal' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700'
+            }`}
+          >
+            <Layers className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900">Multimodal Lab</p>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              Image CNN/MLP, Audio Log-Mel/MFCC, Video motion, CLIP fusion &amp; HF Hub.
             </p>
           </div>
         </button>
@@ -233,7 +280,7 @@ export function CreateAIView({
           type="button"
           onClick={() => setMode('action')}
           aria-pressed={mode === 'action'}
-          className={`text-left rounded-xl border p-5 transition-colors flex items-start gap-4 ${
+          className={`text-left rounded-xl border p-5 transition-colors flex items-start gap-3.5 ${
             mode === 'action'
               ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
               : 'border-slate-200 bg-white hover:border-slate-300'
@@ -246,15 +293,27 @@ export function CreateAIView({
           >
             <Zap className="h-5 w-5" aria-hidden="true" />
           </span>
-          <div>
-            <p className="text-base font-bold text-slate-900">Action AI (Does Real Tasks)</p>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900">Action AI (Tasks)</p>
             <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              Executes math, units, tasks, notes, text stats, passwords &amp; chained commands with
-              honest held-out validation and instant &ldquo;Wrong? Fix &amp; Retrain&rdquo; feedback.
+              Math, units, tasks, notes &amp; chained commands with held-out validation.
             </p>
           </div>
         </button>
       </div>
+
+      {/* MULTIMODAL LAB */}
+      {mode === 'multimodal' && (
+        <MultimodalStudioView
+          sharedWorkerUrl={sharedWorkerUrl}
+          sharedWorkerToken={sharedWorkerToken}
+          onChangeSharedWorkerUrl={onChangeSharedWorkerUrl}
+          onChangeSharedWorkerToken={onChangeSharedWorkerToken}
+          persistedArtifacts={persistedMultimodalArtifacts}
+          onSaveArtifact={onSaveMultimodalArtifact}
+          collectedMediaPack={collectedMediaPack}
+        />
+      )}
 
       {/* LIVE SELF-IMPROVING TEXT AI + GPU WORKER */}
       {mode === 'text' && (
@@ -275,6 +334,12 @@ export function CreateAIView({
           onGoToRun={(id) => onGoToRun(id, 'text')}
           onOpenAdvancedTextTrainer={onOpenAdvancedTextTrainer}
           onQuickCollectForGpu={onQuickCollectForGpu}
+          driveConnectedCount={driveConnectedCount}
+          onBackupModelBeforeUpgrade={onBackupModelBeforeUpgrade}
+          sharedWorkerUrl={sharedWorkerUrl}
+          sharedWorkerToken={sharedWorkerToken}
+          onChangeSharedWorkerUrl={onChangeSharedWorkerUrl}
+          onChangeSharedWorkerToken={onChangeSharedWorkerToken}
         />
       )}
 

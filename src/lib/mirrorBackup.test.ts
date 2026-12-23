@@ -1,320 +1,334 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { DriveAccountSlot } from './firebaseAuth';
-import type { CloudFileIndexEntry } from './googleDrive';
-import type { DatasetShard, SavedModel, StorageAccount } from '../types';
+import type { AllocationStrategy, DatasetShard, SavedModel, StorageAccount } from '../types';
 import { pickTargetAccount } from './storageDb';
 import {
+  backupModelBeforeUpgrade,
   getBackupTargetSlot,
   mergeCloudIndexEntries,
-  mirrorExistingPrimaryEntry,
-  uploadWithMirrorBackup,
+  serializeModelBackupArtifact,
   verifyBackupCopy,
-  type SlotUploadFn,
+  type BackupSlotUploadFn,
 } from './mirrorBackup';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
 
-test('1. two connected accounts: primary and backup both receive verified duplicate copies', async () => {
-  const calls: Array<{ slot: DriveAccountSlot; filename: string }> = [];
-  const uploadFn: SlotUploadFn = async (slot, filename, _data, mimeType) => {
-    calls.push({ slot, filename });
-    return {
-      sha256: SHA_A,
-      file: {
-        id: `drive_${slot}_101`,
-        name: filename,
-        mimeType,
-        sizeBytes: 2048,
-        modifiedTime: '2026-12-22T00:00:00Z',
-        sha256: SHA_A,
-      },
-    };
-  };
-
-  const result = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
-    primarySlot: 'A',
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: [],
-    filename: 'model.safetensors',
-    data: new Uint8Array([1, 2, 3, 4]),
-    mimeType: 'application/octet-stream',
-    sha256Hint: SHA_A,
-    uploadFn,
-  });
-
-  assert.deepEqual(calls, [
-    { slot: 'A', filename: 'model.safetensors' },
-    { slot: 'B', filename: 'model.safetensors' },
-  ]);
-  assert.equal(result.backupStatus, 'completed');
-  assert.equal(result.primaryEntry.uploadStatus, 'completed');
-  assert.equal(result.primaryEntry.accountSlot, 'A');
-  assert.equal(result.primaryEntry.copyRole, 'primary');
-  assert.equal(result.primaryEntry.originalFileId, 'drive_A_101');
-  assert.equal(result.primaryEntry.primaryAccountSlot, 'A');
-  assert.equal(result.primaryEntry.backupAccountSlot, 'B');
-  assert.equal(result.primaryEntry.backupDriveFileId, 'drive_B_101');
-  assert.equal(result.primaryEntry.backupStatus, 'completed');
-  assert.ok(result.primaryEntry.backupVerifiedAt);
-
-  assert.ok(result.backupEntry);
-  assert.equal(result.backupEntry!.accountSlot, 'B');
-  assert.equal(result.backupEntry!.driveFileId, 'drive_B_101');
-  assert.equal(result.backupEntry!.copyRole, 'backup');
-  assert.equal(result.backupEntry!.originalFileId, 'drive_A_101');
-  assert.equal(result.backupEntry!.primaryAccountSlot, 'A');
-  assert.equal(result.backupEntry!.backupAccountSlot, 'B');
-  assert.equal(result.backupEntry!.sizeBytes, 2048);
-  assert.equal(result.backupEntry!.sha256, SHA_A);
-});
-
-test('2a. backup upload error: primary stays safe and backup is marked failed', async () => {
-  const uploadFn: SlotUploadFn = async (slot, filename, _data, mimeType) => {
-    if (slot === 'B') throw new Error('Account B quota exceeded');
-    return {
-      sha256: SHA_A,
-      file: {
-        id: 'drive_A_201',
-        name: filename,
-        mimeType,
-        sizeBytes: 1024,
-        modifiedTime: '2026-12-22T00:00:00Z',
-        sha256: SHA_A,
-      },
-    };
-  };
-
-  const result = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
-    primarySlot: 'A',
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: [],
-    filename: 'corpus.jsonl',
-    data: new Uint8Array([5, 6, 7]),
-    mimeType: 'application/x-ndjson',
-    sha256Hint: SHA_A,
-    uploadFn,
-  });
-
-  assert.equal(result.primaryEntry.uploadStatus, 'completed');
-  assert.equal(result.primaryEntry.driveFileId, 'drive_A_201');
-  assert.equal(result.backupEntry, null);
-  assert.equal(result.backupStatus, 'failed');
-  assert.equal(result.primaryEntry.backupStatus, 'failed');
-  assert.match(result.primaryEntry.backupError || '', /quota exceeded/i);
-  assert.match(result.message, /Primary saved safely to Account A/i);
-});
-
-test('2b. backup checksum mismatch: verification rejects fake/corrupt backup and keeps primary safe', async () => {
-  const uploadFn: SlotUploadFn = async (slot, filename, _data, mimeType) => ({
-    sha256: slot === 'A' ? SHA_A : SHA_B,
-    file: {
-      id: `drive_${slot}_202`,
-      name: filename,
-      mimeType,
-      sizeBytes: 1024,
-      modifiedTime: '2026-12-22T00:00:00Z',
-      sha256: slot === 'A' ? SHA_A : SHA_B,
+function makeSampleModel(overrides: Partial<SavedModel> = {}): SavedModel {
+  return {
+    id: 'model_base_1',
+    name: 'Solar MiniGPT',
+    architecture: 'transformer',
+    topic: 'Solar Energy',
+    version: 1,
+    createdAt: '2026-12-20T00:00:00Z',
+    assignedAccountId: 'acc_a',
+    sizeBytes: 4096,
+    parameterCount: 1200,
+    vocabSize: 3,
+    contextLen: 16,
+    embedDim: 32,
+    hiddenDim: 64,
+    finalLoss: 0.42,
+    finalPerplexity: 1.52,
+    trainingSteps: 40,
+    epochsCompleted: 5,
+    datasetFactCount: 12,
+    datasetWordCount: 120,
+    sampleOutputs: ['solar energy powers panels'],
+    citations: [],
+    tokenizer: {
+      vocab: ['<pad>', 'solar', 'energy'],
+      bosToken: '<bos>',
+      eosToken: '<eos>',
+      unkToken: '<unk>',
     },
-  });
+    weights: {
+      architecture: 'transformer',
+      vocabSize: 3,
+      contextLen: 16,
+      embedDim: 32,
+      hiddenDim: 64,
+      arrays: { w1: [0.1, -0.2, 0.3] },
+    },
+    lossHistory: [{ step: 1, epoch: 1, loss: 1.2, perplexity: 3.32, valLoss: 1.3 }],
+    roundHistory: [],
+    ...overrides,
+  };
+}
 
-  const result = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
-    primarySlot: 'A',
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: [],
-    filename: 'checkpoint.pt',
-    data: new Uint8Array([9, 9]),
-    mimeType: 'application/octet-stream',
-    uploadFn,
-  });
+test('1-3. Global mirror-backup strategy removed; normal uploads/saves/Sync All never mirror', () => {
+  const appSource = readFileSync(resolve('src/App.tsx'), 'utf-8');
+  const storageViewSource = readFileSync(resolve('src/components/StorageView.tsx'), 'utf-8');
+  const storageDbSource = readFileSync(resolve('src/lib/storageDb.ts'), 'utf-8');
+  const typesSource = readFileSync(resolve('src/types.ts'), 'utf-8');
 
-  assert.equal(result.primaryEntry.uploadStatus, 'completed');
-  assert.equal(result.backupEntry, null);
-  assert.equal(result.backupStatus, 'failed');
-  assert.match(result.primaryEntry.backupError || '', /SHA-256/i);
+  // AllocationStrategy strictly excludes 'mirror-backup'
+  assert.match(typesSource, /export type AllocationStrategy\s*=\s*'auto-shard'\s*\|\s*'fill-primary'/);
+  assert.doesNotMatch(typesSource, /mirror-backup/);
 
-  const sizeMismatch = verifyBackupCopy({
-    primaryFileId: 'p1',
-    primarySha256: SHA_A,
-    primarySizeBytes: 100,
-    backupFile: { id: 'b1', name: 'x', mimeType: 'bin', sizeBytes: 99, modifiedTime: '' },
-    backupSha256: SHA_A,
-  });
-  assert.equal(sizeMismatch.ok, false);
+  // Storage UI does not offer a global mirror-backup option
+  assert.doesNotMatch(storageViewSource, /value="mirror-backup"/);
+  assert.match(storageViewSource, /value="auto-shard"/);
+  assert.match(storageViewSource, /value="fill-primary"/);
+
+  // Legacy persisted 'mirror-backup' strategy is normalized safely to 'auto-shard'
+  assert.match(storageDbSource, /rawStrat === 'fill-primary' \? 'fill-primary' : 'auto-shard'/);
+
+  // Normal uploads, model saves, dataset uploads, and Sync All must NOT invoke backupModelBeforeUpgrade
+  assert.equal(
+    (appSource.match(/backupModelBeforeUpgrade\(/g) || []).length,
+    1,
+    'backupModelBeforeUpgrade should only be invoked from the dedicated upgrade handler'
+  );
+  assert.doesNotMatch(appSource, /uploadWithMirrorBackup/);
+  assert.doesNotMatch(appSource, /mirrorExistingPrimaryEntry/);
+
+  // Confirm backupModelBeforeUpgrade is called inside handleBackupModelBeforeUpgrade only
+  const handlerStart = appSource.indexOf('const handleBackupModelBeforeUpgrade');
+  assert.ok(handlerStart >= 0, 'handleBackupModelBeforeUpgrade must exist');
+  const callIdx = appSource.indexOf('backupModelBeforeUpgrade(');
+  assert.ok(callIdx > handlerStart, 'backupModelBeforeUpgrade must live inside handleBackupModelBeforeUpgrade');
 });
 
-test('3. single connected account: explains mirroring needs a second account and never fakes success', async () => {
-  const calls: DriveAccountSlot[] = [];
-  const uploadFn: SlotUploadFn = async (slot, filename, _data, mimeType) => {
-    calls.push(slot);
+test('8. New model creation never shows or triggers backup', () => {
+  const autoLoopSource = readFileSync(resolve('src/components/AutoLoopStudio.tsx'), 'utf-8');
+  const appSource = readFileSync(resolve('src/App.tsx'), 'utf-8');
+
+  // Backup checkbox & call are gated strictly by existing baseModelId (not fresh models)
+  assert.match(autoLoopSource, /const selectedUpgradeModel = baseModelId/);
+  assert.match(autoLoopSource, /if \(!cfg\.baseModelId \|\| !backupBeforeUpgrade \|\| skipBackup \|\| !onBackupModelBeforeUpgrade\)/);
+  assert.match(autoLoopSource, /\{selectedUpgradeModel && \(/);
+
+  // In App.tsx, handleStartAutoLoop never calls backup automatically
+  const loopStart = appSource.indexOf('const handleStartAutoLoop');
+  const loopEnd = appSource.indexOf('const handleStopAutoLoop', loopStart);
+  const loopBody = appSource.slice(loopStart, loopEnd > loopStart ? loopEnd : loopStart + 4000);
+  assert.doesNotMatch(loopBody, /backupModelBeforeUpgrade/);
+  assert.doesNotMatch(loopBody, /handleBackupModelBeforeUpgrade/);
+});
+
+test('9a. Model upgrade backup uploads full recoverable artifact to both connected Drive accounts and verifies SHA-256 + size', async () => {
+  const model = makeSampleModel({ version: 2 });
+  const calls: Array<{ slot: DriveAccountSlot; filename: string; bytesLen: number }> = [];
+
+  const uploadFn: BackupSlotUploadFn = async (slot, filename, data, mimeType) => {
+    const bytesLen = data instanceof Uint8Array ? data.byteLength : data.size;
+    calls.push({ slot, filename, bytesLen });
     return {
       sha256: SHA_A,
       file: {
-        id: 'drive_A_301',
+        id: `drive_${slot}_upg_200`,
         name: filename,
         mimeType,
-        sizeBytes: 512,
+        sizeBytes: bytesLen,
         modifiedTime: '2026-12-22T00:00:00Z',
         sha256: SHA_A,
       },
     };
   };
 
-  const result = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
+  const { record, indexEntries } = await backupModelBeforeUpgrade({
+    model,
+    primarySlot: 'A',
+    connectedSlots: ['A', 'B'],
+    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
+    uploadFn,
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].slot, 'A');
+  assert.equal(calls[1].slot, 'B');
+  assert.equal(calls[0].filename, calls[1].filename);
+  assert.match(calls[0].filename, /solar-minigpt-v2-upgrade-backup-.*\.json$/);
+
+  assert.equal(record.status, 'completed');
+  assert.equal(record.modelId, model.id);
+  assert.equal(record.modelVersion, 2);
+  assert.equal(record.targetUpgradeVersion, 3);
+  assert.equal(record.primaryAccountSlot, 'A');
+  assert.equal(record.backupAccountSlot, 'B');
+  assert.equal(record.primaryDriveFileId, 'drive_A_upg_200');
+  assert.equal(record.backupDriveFileId, 'drive_B_upg_200');
+  assert.equal(record.sha256, SHA_A);
+  assert.ok(record.verifiedAt);
+
+  assert.equal(indexEntries.length, 2);
+  const primaryEntry = indexEntries.find((e) => e.copyRole === 'primary')!;
+  const backupEntry = indexEntries.find((e) => e.copyRole === 'backup')!;
+  assert.equal(primaryEntry.associationId, `${model.id}@v2`);
+  assert.equal(backupEntry.associationId, `${model.id}@v2`);
+  assert.equal(backupEntry.originalFileId, primaryEntry.driveFileId);
+  assert.equal(primaryEntry.backupStatus, 'completed');
+
+  // Verify artifact JSON preserves complete weights, tokenizer, architecture, and version
+  const serialized = serializeModelBackupArtifact(model);
+  const parsed = JSON.parse(serialized.json);
+  assert.equal(parsed.schema, 'modelfoundry-model-backup-v1');
+  assert.equal(parsed.modelId, model.id);
+  assert.equal(parsed.modelVersion, 2);
+  assert.deepEqual(parsed.model.weights, model.weights);
+  assert.deepEqual(parsed.model.tokenizer, model.tokenizer);
+  assert.equal(parsed.model.embedDim, model.embedDim);
+
+  // Subsequent backup produces a unique entry without overwriting previous backup history
+  const merged = mergeCloudIndexEntries(indexEntries, [
+    { ...primaryEntry, driveFileId: 'drive_A_upg_201', fileName: 'solar-minigpt-v2-upgrade-backup-later.json' },
+  ]);
+  assert.equal(merged.length, 3);
+});
+
+test('9b. Single connected account reports needs-second-account honestly without faking dual backup', async () => {
+  const model = makeSampleModel();
+  const calls: DriveAccountSlot[] = [];
+
+  const { record, indexEntries } = await backupModelBeforeUpgrade({
+    model,
     primarySlot: 'A',
     connectedSlots: ['A'],
     accountEmails: { A: 'a@example.com' },
-    existingIndex: [],
-    filename: 'weights.json',
-    data: new Uint8Array([1, 2]),
-    mimeType: 'application/json',
-    uploadFn,
-  });
-
-  assert.deepEqual(calls, ['A']);
-  assert.equal(result.primaryEntry.uploadStatus, 'completed');
-  assert.equal(result.backupEntry, null);
-  assert.equal(result.backupStatus, 'needs-second-account');
-  assert.equal(result.primaryEntry.backupStatus, 'needs-second-account');
-  assert.equal(result.primaryEntry.backupDriveFileId, undefined);
-  assert.match(result.message, /requires a second connected Google Drive account/i);
-  assert.equal(getBackupTargetSlot('A', ['A']), null);
-  assert.equal(getBackupTargetSlot('A', ['A', 'B']), 'B');
-});
-
-test('4. repeated backup operation: reuses matching SHA-256 copy with zero duplicate uploads', async () => {
-  let uploadCalls = 0;
-  const uploadFn: SlotUploadFn = async (slot, filename, _data, mimeType) => {
-    uploadCalls++;
-    return {
-      sha256: SHA_A,
-      file: {
-        id: `drive_${slot}_401`,
-        name: filename,
-        mimeType,
-        sizeBytes: 777,
-        modifiedTime: '2026-12-22T00:00:00Z',
-        sha256: SHA_A,
-      },
-    };
-  };
-
-  const first = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
-    primarySlot: 'A',
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: [],
-    filename: 'dataset.jsonl',
-    data: new Uint8Array([42]),
-    mimeType: 'application/x-ndjson',
-    sha256Hint: SHA_A,
-    uploadFn,
-  });
-  assert.equal(uploadCalls, 2);
-
-  const indexAfterFirst = mergeCloudIndexEntries([], [first.primaryEntry, first.backupEntry!]);
-  assert.equal(indexAfterFirst.length, 2);
-
-  // Second identical run should perform ZERO new uploads
-  const second = await uploadWithMirrorBackup({
-    strategy: 'mirror-backup',
-    primarySlot: 'A',
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: indexAfterFirst,
-    filename: 'dataset.jsonl',
-    data: new Uint8Array([42]),
-    mimeType: 'application/x-ndjson',
-    sha256Hint: SHA_A,
-    uploadFn,
-  });
-  assert.equal(uploadCalls, 2);
-  assert.equal(second.primaryReused, true);
-  assert.equal(second.backupReused, true);
-  assert.equal(second.backupStatus, 'completed');
-
-  const indexAfterSecond = mergeCloudIndexEntries(indexAfterFirst, [
-    second.primaryEntry,
-    second.backupEntry!,
-  ]);
-  assert.equal(indexAfterSecond.length, 2);
-});
-
-test('5. retry mirroring an existing primary uploads only to the missing backup account', async () => {
-  const pendingPrimary: CloudFileIndexEntry = {
-    id: 'idx_p',
-    driveFileId: 'drive_A_501',
-    accountSlot: 'A',
-    accountEmail: 'a@example.com',
-    fileName: 'late-mirror.pt',
-    category: 'model',
-    mimeType: 'application/octet-stream',
-    sizeBytes: 333,
-    sha256: SHA_A,
-    version: 1,
-    uploadStatus: 'completed',
-    createdAt: '2026-12-22T00:00:00Z',
-    lastVerifiedAt: '2026-12-22T00:00:00Z',
-    copyRole: 'primary',
-    originalFileId: 'drive_A_501',
-    primaryAccountSlot: 'A',
-    backupStatus: 'needs-second-account',
-  };
-
-  let downloads = 0;
-  let uploads = 0;
-  const res = await mirrorExistingPrimaryEntry({
-    primaryEntry: pendingPrimary,
-    connectedSlots: ['A', 'B'],
-    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-    existingIndex: [pendingPrimary],
-    downloadFn: async (slot, id) => {
-      downloads++;
-      assert.equal(slot, 'A');
-      assert.equal(id, 'drive_A_501');
-      return { blob: new Blob([new Uint8Array([1, 2, 3])]), sha256: SHA_A };
-    },
-    uploadFn: async (slot, filename, _data, mimeType) => {
-      uploads++;
-      assert.equal(slot, 'B');
+    uploadFn: async (slot, filename, data, mimeType) => {
+      calls.push(slot);
+      const bytesLen = data instanceof Uint8Array ? data.byteLength : data.size;
       return {
         sha256: SHA_A,
         file: {
-          id: 'drive_B_501',
+          id: 'drive_A_only_1',
           name: filename,
           mimeType,
-          sizeBytes: 333,
-          modifiedTime: '2026-12-22T00:01:00Z',
+          sizeBytes: bytesLen,
+          modifiedTime: '2026-12-22T00:00:00Z',
           sha256: SHA_A,
         },
       };
     },
   });
 
-  assert.equal(downloads, 1);
-  assert.equal(uploads, 1);
-  assert.equal(res.backupStatus, 'completed');
-  assert.equal(res.primaryEntry.backupDriveFileId, 'drive_B_501');
-  assert.equal(res.backupEntry?.originalFileId, 'drive_A_501');
+  assert.deepEqual(calls, ['A']);
+  assert.equal(record.status, 'needs-second-account');
+  assert.equal(record.primaryDriveFileId, 'drive_A_only_1');
+  assert.equal(record.backupDriveFileId, undefined);
+  assert.match(record.error || '', /Account B/i);
+  assert.equal(indexEntries.length, 1);
+  assert.equal(indexEntries[0].backupStatus, 'needs-second-account');
+  assert.equal(getBackupTargetSlot('A', ['A']), null);
+  assert.equal(getBackupTargetSlot('A', ['A', 'B']), 'B');
 });
 
-test('6. existing auto-shard and fill-primary strategies remain unchanged', async () => {
+test('10. Backup failure or checksum/size mismatch fails cleanly and preserves primary copy while blocking auto-upgrade', async () => {
+  const model = makeSampleModel();
+
+  // Case A: Secondary upload throws error
+  const uploadErrRes = await backupModelBeforeUpgrade({
+    model,
+    primarySlot: 'A',
+    connectedSlots: ['A', 'B'],
+    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
+    uploadFn: async (slot, filename, data, mimeType) => {
+      if (slot === 'B') throw new Error('Account B quota exceeded');
+      const bytesLen = data instanceof Uint8Array ? data.byteLength : data.size;
+      return {
+        sha256: SHA_A,
+        file: {
+          id: 'drive_A_safe_1',
+          name: filename,
+          mimeType,
+          sizeBytes: bytesLen,
+          modifiedTime: '2026-12-22T00:00:00Z',
+          sha256: SHA_A,
+        },
+      };
+    },
+  });
+
+  assert.equal(uploadErrRes.record.status, 'failed');
+  assert.equal(uploadErrRes.record.primaryDriveFileId, 'drive_A_safe_1');
+  assert.equal(uploadErrRes.record.backupDriveFileId, undefined);
+  assert.match(uploadErrRes.record.error || '', /quota exceeded/i);
+  assert.equal(uploadErrRes.indexEntries.length, 1);
+  assert.equal(uploadErrRes.indexEntries[0].backupStatus, 'failed');
+
+  // Case B: Checksum mismatch
+  const hashMismatchRes = await backupModelBeforeUpgrade({
+    model,
+    primarySlot: 'A',
+    connectedSlots: ['A', 'B'],
+    accountEmails: { A: 'a@example.com', B: 'b@example.com' },
+    uploadFn: async (slot, filename, data, mimeType) => {
+      const bytesLen = data instanceof Uint8Array ? data.byteLength : data.size;
+      const hash = slot === 'A' ? SHA_A : SHA_B;
+      return {
+        sha256: hash,
+        file: {
+          id: `drive_${slot}_badhash`,
+          name: filename,
+          mimeType,
+          sizeBytes: bytesLen,
+          modifiedTime: '2026-12-22T00:00:00Z',
+          sha256: hash,
+        },
+      };
+    },
+  });
+  assert.equal(hashMismatchRes.record.status, 'failed');
+  assert.match(hashMismatchRes.record.error || '', /SHA-256/i);
+
+  // Case C: Size mismatch & identical file ID rejection
+  assert.equal(
+    verifyBackupCopy({
+      primaryFileId: 'p1',
+      primarySha256: SHA_A,
+      primarySizeBytes: 100,
+      backupFile: { id: 'b1', name: 'x', mimeType: 'application/json', sizeBytes: 99, modifiedTime: '' },
+      backupSha256: SHA_A,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verifyBackupCopy({
+      primaryFileId: 'same_id',
+      primarySha256: SHA_A,
+      primarySizeBytes: 100,
+      backupFile: { id: 'same_id', name: 'x', mimeType: 'application/json', sizeBytes: 100, modifiedTime: '' },
+      backupSha256: SHA_A,
+    }).ok,
+    false
+  );
+
+  // Confirm UI blocks auto-upgrade until user chooses Retry Backup or Proceed Without Backup
+  const autoLoopSource = readFileSync(resolve('src/components/AutoLoopStudio.tsx'), 'utf-8');
+  assert.match(autoLoopSource, /if \(record\.status === 'completed'\)/);
+  assert.match(autoLoopSource, /setUpgradeBackupFailure\(\{ record, pendingCfg: cfg \}\)/);
+  assert.match(autoLoopSource, /Retry Backup/);
+  assert.match(autoLoopSource, /Proceed Without Backup/);
+});
+
+test('11. Upgrading a model creates a new version record and preserves the previous version', () => {
+  const appSource = readFileSync(resolve('src/App.tsx'), 'utf-8');
+  const loopStart = appSource.indexOf('const handleStartAutoLoop');
+  const loopEnd = appSource.indexOf('const handleStopAutoLoop', loopStart);
+  const loopBody = appSource.slice(loopStart, loopEnd > loopStart ? loopEnd : loopStart + 8000);
+
+  // Must create a brand-new model ID with parentModelId and version + 1 instead of overwriting baseModel
+  assert.match(loopBody, /model_upg_/);
+  assert.match(loopBody, /const upgradeTargetVersion = baseModel \? \(baseModel\.version \?\? 1\) \+ 1 : 1/);
+  assert.match(loopBody, /id:\s*upgradeRunId/);
+  assert.match(loopBody, /parentModelId:\s*baseModel\?\.id/);
+  assert.match(loopBody, /version:\s*upgradeTargetVersion/);
+  assert.match(loopBody, /return \[savedModel, \.\.\.prev\]/);
+});
+
+test('12. Existing fill-primary and auto-shard pickTargetAccount behaviors continue working', () => {
   const accounts: StorageAccount[] = [
     {
       id: 'acc_a',
       name: 'Account A',
       provider: 'Drive',
       role: 'Primary Active',
-      capacityGb: 100,
+      capacityGb: 400,
       usedGb: 20,
       trackedMb: 200,
       region: 'Global',
@@ -327,7 +341,7 @@ test('6. existing auto-shard and fill-primary strategies remain unchanged', asyn
       name: 'Account B',
       provider: 'Drive',
       role: 'Secondary Active',
-      capacityGb: 100,
+      capacityGb: 400,
       usedGb: 5,
       trackedMb: 10,
       region: 'Global',
@@ -347,40 +361,9 @@ test('6. existing auto-shard and fill-primary strategies remain unchanged', asyn
       createdAt: '2026-12-01',
     },
   ];
-  const models: SavedModel[] = [];
+  const fillStrategy: AllocationStrategy = 'fill-primary';
+  const shardStrategy: AllocationStrategy = 'auto-shard';
 
-  assert.equal(pickTargetAccount(accounts, 'fill-primary', shards, models)?.id, 'acc_a');
-  assert.equal(pickTargetAccount(accounts, 'auto-shard', shards, models)?.id, 'acc_b');
-
-  // Single upload only for auto-shard and fill-primary
-  for (const strategy of ['auto-shard', 'fill-primary'] as const) {
-    const calls: DriveAccountSlot[] = [];
-    const res = await uploadWithMirrorBackup({
-      strategy,
-      primarySlot: 'A',
-      connectedSlots: ['A', 'B'],
-      accountEmails: { A: 'a@example.com', B: 'b@example.com' },
-      existingIndex: [],
-      filename: `${strategy}.bin`,
-      data: new Uint8Array([1]),
-      mimeType: 'application/octet-stream',
-      uploadFn: async (slot, filename, _data, mimeType) => {
-        calls.push(slot);
-        return {
-          sha256: SHA_A,
-          file: {
-            id: `drive_${slot}_${strategy}`,
-            name: filename,
-            mimeType,
-            sizeBytes: 1,
-            modifiedTime: '2026-12-22T00:00:00Z',
-            sha256: SHA_A,
-          },
-        };
-      },
-    });
-    assert.deepEqual(calls, ['A']);
-    assert.equal(res.backupEntry, null);
-    assert.equal(res.backupStatus, 'not-requested');
-  }
+  assert.equal(pickTargetAccount(accounts, fillStrategy, shards, [])?.id, 'acc_a');
+  assert.equal(pickTargetAccount(accounts, shardStrategy, shards, [])?.id, 'acc_b');
 });

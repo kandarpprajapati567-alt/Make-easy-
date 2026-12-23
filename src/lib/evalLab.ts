@@ -11,6 +11,7 @@ export type ModelOriginType =
   | 'lora-adapter'
   | 'qlora-adapter'
   | 'browser-experimental'
+  | 'multimodal-browser'
   | 'action-classifier';
 
 export type ModelFormatSupport = 'pt' | 'safetensors' | 'lora-zip' | 'json-weights' | 'gguf';

@@ -178,33 +178,48 @@ export async function listDriveFiles(
   accountSlot?: DriveAccountSlot
 ): Promise<DriveFileItem[]> {
   const query = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
-  const res = await driveFetch(
-    `${DRIVE_API}/files?q=${query}&orderBy=modifiedTime desc&pageSize=100&fields=files(id,name,mimeType,size,modifiedTime,webViewLink,sha256Checksum)`,
-    token
-  );
-  const data = (await res.json()) as {
-    files?: Array<{
-      id: string;
-      name: string;
-      mimeType: string;
-      size?: string;
-      modifiedTime?: string;
-      webViewLink?: string;
-      sha256Checksum?: string;
-    }>;
-  };
+  const allFiles: DriveFileItem[] = [];
+  let pageToken = '';
+  let pages = 0;
 
-  return (data.files ?? []).map((f) => ({
-    id: f.id,
-    name: f.name,
-    mimeType: f.mimeType,
-    sizeBytes: Number(f.size || 0),
-    modifiedTime: f.modifiedTime || '',
-    sha256: f.sha256Checksum,
-    accountSlot,
-    webViewLink:
-      f.webViewLink && /^https:\/\//i.test(f.webViewLink) ? f.webViewLink : undefined,
-  }));
+  do {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const res = await driveFetch(
+      `${DRIVE_API}/files?q=${query}&orderBy=modifiedTime desc&pageSize=100&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,sha256Checksum)${tokenParam}`,
+      token
+    );
+    const data = (await res.json()) as {
+      nextPageToken?: string;
+      files?: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        size?: string;
+        modifiedTime?: string;
+        webViewLink?: string;
+        sha256Checksum?: string;
+      }>;
+    };
+
+    for (const f of data.files ?? []) {
+      allFiles.push({
+        id: f.id,
+        name: f.name,
+        mimeType: f.mimeType,
+        sizeBytes: Number(f.size || 0),
+        modifiedTime: f.modifiedTime || '',
+        sha256: f.sha256Checksum,
+        accountSlot,
+        webViewLink:
+          f.webViewLink && /^https:\/\//i.test(f.webViewLink) ? f.webViewLink : undefined,
+      });
+    }
+
+    pageToken = data.nextPageToken || '';
+    pages += 1;
+  } while (pageToken && pages < 50);
+
+  return allFiles;
 }
 
 export async function uploadFileToDrive(

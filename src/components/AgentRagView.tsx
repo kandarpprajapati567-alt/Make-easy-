@@ -26,6 +26,10 @@ import {
   type ConversationTurn,
   type MemoryChunk,
 } from '../lib/ragMemory';
+import type { SavedModel } from '../types';
+import type { CollectedMediaPack } from '../lib/parallelAgentWorkflow';
+import type { PersistedMultimodalArtifacts, PersistedMultimodalItem } from '../lib/storageDb';
+import { ParallelAgentHub } from './ParallelAgentHub';
 
 interface AgentRagViewProps {
   facts: VerifiedFact[];
@@ -41,6 +45,22 @@ interface AgentRagViewProps {
   onAddNote: (text: string) => void;
   taskTextsSnapshot: () => string[];
   noteTextsSnapshot: () => string[];
+  sharedWorkerUrl: string;
+  sharedWorkerToken: string;
+  onChangeSharedWorkerUrl: (url: string) => void;
+  onChangeSharedWorkerToken: (token: string) => void;
+  savedTextModels: SavedModel[];
+  collectedMediaPack: CollectedMediaPack | null;
+  onUpdateMediaPack: (pack: CollectedMediaPack) => void;
+  onQuickCollectText: (
+    topic: string,
+    language: string
+  ) => Promise<{ added: number; totalApproved: number; totalWords: number }>;
+  onSaveMultimodalArtifact: (
+    modality: keyof PersistedMultimodalArtifacts,
+    item: PersistedMultimodalItem
+  ) => void;
+  onOpenMultimodalLab: () => void;
 }
 
 export function AgentRagView({
@@ -57,6 +77,16 @@ export function AgentRagView({
   onAddNote,
   taskTextsSnapshot,
   noteTextsSnapshot,
+  sharedWorkerUrl,
+  sharedWorkerToken,
+  onChangeSharedWorkerUrl,
+  onChangeSharedWorkerToken,
+  savedTextModels,
+  collectedMediaPack,
+  onUpdateMediaPack,
+  onQuickCollectText,
+  onSaveMultimodalArtifact,
+  onOpenMultimodalLab,
 }: AgentRagViewProps) {
   const [goal, setGoal] = useState('audit dataset quality and check GPU VRAM fit for training');
   const [activePlan, setActivePlan] = useState<AgentPlan | null>(agentPlans[0] || null);
@@ -183,6 +213,19 @@ export function AgentRagView({
 
   return (
     <div className="space-y-6">
+      <ParallelAgentHub
+        sharedWorkerUrl={sharedWorkerUrl}
+        sharedWorkerToken={sharedWorkerToken}
+        onChangeSharedWorkerUrl={onChangeSharedWorkerUrl}
+        onChangeSharedWorkerToken={onChangeSharedWorkerToken}
+        savedTextModels={savedTextModels}
+        collectedMediaPack={collectedMediaPack}
+        onUpdateMediaPack={onUpdateMediaPack}
+        onQuickCollectText={onQuickCollectText}
+        onSaveMultimodalArtifact={onSaveMultimodalArtifact}
+        onOpenMultimodalLab={onOpenMultimodalLab}
+      />
+
       {/* 1. Structured Agent Control Center */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">

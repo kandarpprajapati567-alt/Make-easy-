@@ -17,10 +17,35 @@ import type { ModelRegistryEntry } from './evalLab';
 import type { AuditLogEntry } from './security';
 import type { AgentPlan } from './agentPlatform';
 import type { ExperimentRun } from './experimentTracker';
+import type { DatasetShardManifest } from './autoShard';
+import type { ModelBackupRecord } from './mirrorBackup';
 
 const DB_NAME = 'modelfoundry_db_v1';
 const DB_VERSION = 1;
 const STORE_KV = 'state';
+
+export interface PersistedMultimodalItem {
+  id: string;
+  name: string;
+  schema: string;
+  summary: string;
+  createdAt: string;
+  payload: string;
+}
+
+export interface PersistedMultimodalArtifacts {
+  image: PersistedMultimodalItem[];
+  audio: PersistedMultimodalItem[];
+  video: PersistedMultimodalItem[];
+  multimodal: PersistedMultimodalItem[];
+}
+
+export const EMPTY_MULTIMODAL_ARTIFACTS = (): PersistedMultimodalArtifacts => ({
+  image: [],
+  audio: [],
+  video: [],
+  multimodal: [],
+});
 
 export interface PersistedWorkspace {
   accounts: StorageAccount[];
@@ -39,6 +64,10 @@ export interface PersistedWorkspace {
   auditLogs?: AuditLogEntry[];
   agentPlans?: AgentPlan[];
   experiments?: ExperimentRun[];
+  datasetManifests?: DatasetShardManifest[];
+  modelBackups?: ModelBackupRecord[];
+  multimodalArtifacts?: PersistedMultimodalArtifacts;
+  bpeTokenizerArtifact?: string | null;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -95,14 +124,22 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
 }
 
 export async function loadWorkspaceState(): Promise<PersistedWorkspace | null> {
+  const normalize = (ws: PersistedWorkspace): PersistedWorkspace => {
+    const rawStrat = ws.strategy as string | undefined;
+    return {
+      ...ws,
+      strategy: rawStrat === 'fill-primary' ? 'fill-primary' : 'auto-shard',
+    };
+  };
+
   const fromIdb = await idbGet<PersistedWorkspace>('workspace');
-  if (fromIdb && Array.isArray(fromIdb.accounts)) return fromIdb;
+  if (fromIdb && Array.isArray(fromIdb.accounts)) return normalize(fromIdb);
 
   try {
     const raw = localStorage.getItem(`${DB_NAME}:workspace`);
     if (raw) {
       const parsed = JSON.parse(raw) as PersistedWorkspace;
-      if (Array.isArray(parsed.accounts)) return parsed;
+      if (Array.isArray(parsed.accounts)) return normalize(parsed);
     }
   } catch {
     // ignore malformed fallback
@@ -131,7 +168,7 @@ export function pickTargetAccount(
     return pool.find((a) => a.usedGb < a.capacityGb * 0.95) ?? pool[0];
   }
 
-  // Auto-shard & mirror select the account with lowest tracked item bytes first to balance evenly
+  // Auto-shard selects the account with lowest tracked item bytes first to balance evenly
   const usageBytes = new Map<string, number>();
   for (const a of pool) usageBytes.set(a.id, 0);
   for (const s of shards) {

@@ -37,6 +37,13 @@ import {
   type StorageAssetCategory,
 } from '../lib/googleDrive';
 import {
+  countShardsByAccount,
+  DEFAULT_SHARD_SIZE_BYTES,
+  SHARD_SIZE_OPTIONS,
+  type DatasetShardManifest,
+} from '../lib/autoShard';
+import type { ModelBackupRecord } from '../lib/mirrorBackup';
+import {
   getBrowserStorageEstimate,
   isLocalFolderSyncSupported,
   type LocalFolderEntry,
@@ -66,6 +73,9 @@ interface StorageViewProps {
   driveA: DualDriveAccountViewState;
   driveB: DualDriveAccountViewState;
   cloudFileIndex: CloudFileIndexEntry[];
+  datasetManifests: DatasetShardManifest[];
+  modelBackups: ModelBackupRecord[];
+  shardProgress: { message: string; completed: number; total: number } | null;
   uploadPreference: 'auto-most-free' | 'prefer-A' | 'prefer-B';
   uploadProgress: { fileName: string; uploaded: number; total: number } | null;
   onChangeUploadPreference: (pref: 'auto-most-free' | 'prefer-A' | 'prefer-B') => void;
@@ -75,7 +85,9 @@ interface StorageViewProps {
   onSyncAllToDrive: (slot: DriveAccountSlot) => void;
   onUploadFactsToDrive: (slot: DriveAccountSlot) => void;
   onUploadBinaryFile: (file: File, manualSlot?: DriveAccountSlot) => Promise<void>;
-  onRetryMirrorBackup: (entry: CloudFileIndexEntry) => Promise<void>;
+  onShardedDatasetUpload: (file: File, shardSizeBytes: number) => Promise<void>;
+  onRetryDatasetManifest: (manifest: DatasetShardManifest, replacementFile?: File) => Promise<void>;
+  onReconstructDataset: (manifest: DatasetShardManifest) => Promise<void>;
   onDownloadDriveFile: (slot: DriveAccountSlot, file: DriveFileItem) => void;
   onImportDriveModel: (slot: DriveAccountSlot, file: DriveFileItem) => void;
   onImportDriveDataset: (slot: DriveAccountSlot, file: DriveFileItem) => void;
@@ -107,6 +119,9 @@ export function StorageView({
   driveA,
   driveB,
   cloudFileIndex,
+  datasetManifests,
+  modelBackups,
+  shardProgress,
   uploadPreference,
   uploadProgress,
   onChangeUploadPreference,
@@ -116,7 +131,9 @@ export function StorageView({
   onSyncAllToDrive,
   onUploadFactsToDrive,
   onUploadBinaryFile,
-  onRetryMirrorBackup,
+  onShardedDatasetUpload,
+  onRetryDatasetManifest,
+  onReconstructDataset,
   onDownloadDriveFile,
   onImportDriveModel,
   onImportDriveDataset,
@@ -139,6 +156,7 @@ export function StorageView({
   } | null>(null);
   const [deletingDrive, setDeletingDrive] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<'all' | StorageAssetCategory>('all');
+  const [shardSizeBytes, setShardSizeBytes] = useState<number>(DEFAULT_SHARD_SIZE_BYTES);
   const [browserEst, setBrowserEst] = useState<{ usageBytes: number; quotaBytes: number } | null>(null);
 
   const [name, setName] = useState('');
@@ -153,13 +171,23 @@ export function StorageView({
   }, [shards.length, models.length, actionModels.length]);
 
   const anyDriveConnected = driveA.connected || driveB.connected;
-  const bothDrivesConnected = driveA.connected && driveB.connected;
   const verifiedTotalLimit =
     (driveA.connected && driveA.quota?.limitBytes ? driveA.quota.limitBytes : 0) +
     (driveB.connected && driveB.quota?.limitBytes ? driveB.quota.limitBytes : 0);
   const verifiedTotalUsed =
     (driveA.connected && driveA.quota ? driveA.quota.usageBytes : 0) +
     (driveB.connected && driveB.quota ? driveB.quota.usageBytes : 0);
+  const verifiedTotalFree =
+    (driveA.connected && driveA.quota?.availableBytes !== null && driveA.quota?.availableBytes !== undefined
+      ? driveA.quota.availableBytes
+      : 0) +
+    (driveB.connected && driveB.quota?.availableBytes !== null && driveB.quota?.availableBytes !== undefined
+      ? driveB.quota.availableBytes
+      : 0);
+  const hasNumericFree =
+    (driveA.connected && driveA.quota?.availableBytes !== null && driveA.quota?.availableBytes !== undefined) ||
+    (driveB.connected && driveB.quota?.availableBytes !== null && driveB.quota?.availableBytes !== undefined);
+  const shardCounts = countShardsByAccount(datasetManifests);
 
   const plannerTotalGb = accounts.reduce((sum, a) => sum + a.capacityGb, 0);
   const folderSupported = isLocalFolderSyncSupported();
@@ -418,16 +446,50 @@ export function StorageView({
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs tabular-nums shrink-0">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs tabular-nums shrink-0 space-y-0.5">
             <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-              Live Verified Capacity
+              Combined Available Capacity (Live API)
             </p>
-            <p className="font-mono font-bold text-slate-900 mt-0.5">
-              {verifiedTotalLimit > 0
-                ? `${formatGbFromBytes(verifiedTotalUsed)} / ${formatGbFromBytes(verifiedTotalLimit)}`
+            <p className="font-mono font-bold text-slate-900">
+              {hasNumericFree
+                ? `${formatGbFromBytes(verifiedTotalFree)} free`
                 : anyDriveConnected
-                  ? `${formatGbFromBytes(verifiedTotalUsed)} used (pending cap)`
+                  ? `${formatGbFromBytes(verifiedTotalUsed)} used (cap pending)`
                   : '0 GB verified (not connected)'}
+            </p>
+            {verifiedTotalLimit > 0 && (
+              <p className="text-[10px] font-mono text-slate-500">
+                {formatGbFromBytes(verifiedTotalUsed)} used / {formatGbFromBytes(verifiedTotalLimit)} total
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Live per-account shard & quota summary */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs tabular-nums">
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Account A Shards</p>
+            <p className="font-mono font-bold text-slate-900 mt-0.5">{shardCounts.A} shards</p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {driveA.connected && driveA.quota?.availableBytes !== null && driveA.quota?.availableBytes !== undefined
+                ? `${formatGbFromBytes(driveA.quota.availableBytes)} free`
+                : driveA.connected ? 'Quota loading' : 'Offline'}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Account B Shards</p>
+            <p className="font-mono font-bold text-slate-900 mt-0.5">{shardCounts.B} shards</p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {driveB.connected && driveB.quota?.availableBytes !== null && driveB.quota?.availableBytes !== undefined
+                ? `${formatGbFromBytes(driveB.quota.availableBytes)} free`
+                : driveB.connected ? 'Quota loading' : 'Offline'}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Model Upgrade Backups</p>
+            <p className="font-mono font-bold text-slate-900 mt-0.5">{modelBackups.length} recorded</p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Only created on explicit upgrade
             </p>
           </div>
         </div>
@@ -498,25 +560,6 @@ export function StorageView({
             </div>
           </div>
 
-          {strategy === 'mirror-backup' && (
-            <p
-              role="status"
-              className={`text-[11px] rounded-lg px-3 py-2 border ${
-                bothDrivesConnected
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                  : 'bg-amber-50 border-amber-200 text-amber-800'
-              }`}
-            >
-              {bothDrivesConnected
-                ? 'Mirror Backup active: every upload saves a primary copy and a SHA-256 verified duplicate across Account A and Account B.'
-                : `Mirror Backup requires both Google Account A and Account B connected. ${
-                    anyDriveConnected
-                      ? `Currently only Account ${driveA.connected ? 'A' : 'B'} is connected — uploads will save the primary copy and mark backup as needing a second account.`
-                      : 'Connect both accounts above to enable real dual-account mirroring.'
-                  }`}
-            </p>
-          )}
-
           {uploadProgress && (
             <div className="space-y-1 text-xs">
               <div className="flex justify-between tabular-nums">
@@ -536,6 +579,242 @@ export function StorageView({
                   }}
                 />
               </div>
+            </div>
+          )}
+        </div>
+
+        {/* REAL Distributed Auto-Shard Dataset Uploader & Manifests */}
+        <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900">
+                Distributed Auto-Shard Dataset Upload (No Duplicate Copies)
+              </h3>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Slices large datasets with <code>Blob.slice</code> into independent Drive shard files
+                using live API free space across Account A and Account B (distinct from Drive&apos;s
+                5 MB resumable upload chunks). Source files stay untouched.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <select
+                aria-label="Dataset shard size"
+                value={shardSizeBytes}
+                onChange={(e) => setShardSizeBytes(Number(e.target.value))}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium"
+              >
+                {SHARD_SIZE_OPTIONS.map((opt) => (
+                  <option key={opt.bytes} value={opt.bytes}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <label
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap ${
+                  anyDriveConnected && !shardProgress
+                    ? 'bg-blue-600 hover:bg-blue-700 cursor-pointer'
+                    : 'bg-slate-400 cursor-not-allowed'
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Shard &amp; Upload Dataset
+                <input
+                  type="file"
+                  disabled={!anyDriveConnected || Boolean(shardProgress)}
+                  className="sr-only"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    await onShardedDatasetUpload(file, shardSizeBytes);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+
+          {shardProgress && (
+            <div role="status" className="space-y-1 text-xs">
+              <div className="flex justify-between gap-2 tabular-nums">
+                <span className="font-medium text-blue-900 truncate inline-flex items-center gap-1.5">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {shardProgress.message}
+                </span>
+                <span className="font-mono text-blue-800 shrink-0">
+                  {shardProgress.completed}/{shardProgress.total}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-blue-100 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all"
+                  style={{
+                    width: `${Math.min(100, (shardProgress.completed / Math.max(1, shardProgress.total)) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {datasetManifests.length === 0 ? (
+            <p className="text-[11px] text-slate-600 border-t border-blue-200/70 pt-3">
+              No sharded datasets uploaded yet. Use <strong>Shard &amp; Upload Dataset</strong> above
+              to distribute large datasets across Account A and Account B with a verifiable manifest.
+            </p>
+          ) : (
+            <div className="overflow-x-auto border border-slate-200 rounded-lg bg-white">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Dataset</th>
+                    <th className="px-3 py-2 font-medium text-right">Size</th>
+                    <th className="px-3 py-2 font-medium">Shards (A / B)</th>
+                    <th className="px-3 py-2 font-medium">Upload</th>
+                    <th className="px-3 py-2 font-medium">Reconstruction</th>
+                    <th className="px-3 py-2 font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 tabular-nums">
+                  {datasetManifests.map((m) => {
+                    const aCount = m.shards.filter((s) => s.accountSlot === 'A' && s.status === 'completed').length;
+                    const bCount = m.shards.filter((s) => s.accountSlot === 'B' && s.status === 'completed').length;
+                    const doneCount = aCount + bCount;
+                    return (
+                      <tr key={m.datasetId} className="hover:bg-slate-50">
+                        <td className="px-3 py-2 font-medium text-slate-900 max-w-[180px] truncate" title={m.warning || m.originalName}>
+                          {m.originalName}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                          {formatBytes(m.originalSizeBytes)}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
+                          {doneCount}/{m.totalShards} (A:{aCount} · B:{bCount})
+                        </td>
+                        <td className="px-3 py-2 text-[10px] font-semibold uppercase whitespace-nowrap">
+                          <span
+                            className={
+                              m.status === 'completed'
+                                ? 'text-emerald-700'
+                                : m.status === 'partial'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                            }
+                          >
+                            {m.status}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-[10px] whitespace-nowrap" title={m.reconstructionError}>
+                          <span
+                            className={
+                              m.reconstructionStatus === 'verified'
+                                ? 'font-semibold text-emerald-700'
+                                : m.reconstructionStatus === 'failed'
+                                  ? 'font-semibold text-red-700'
+                                  : 'text-slate-500'
+                            }
+                          >
+                            {m.reconstructionStatus || 'untested'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-[11px] whitespace-nowrap space-x-2">
+                          {m.status === 'completed' ? (
+                            <button
+                              type="button"
+                              disabled={Boolean(shardProgress)}
+                              onClick={() => void onReconstructDataset(m)}
+                              className="text-blue-700 font-semibold hover:underline disabled:opacity-50"
+                            >
+                              Reconstruct
+                            </button>
+                          ) : (
+                            <label className="text-amber-700 font-semibold hover:underline cursor-pointer">
+                              Retry
+                              <input
+                                type="file"
+                                className="sr-only"
+                                onChange={async (e) => {
+                                  const f = e.target.files?.[0];
+                                  await onRetryDatasetManifest(m, f);
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Model Upgrade Backup History (read-only audit; backups triggered ONLY inside model upgrade workflow) */}
+        <div className="border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-slate-800">
+              Model Upgrade Backup History ({modelBackups.length})
+            </h3>
+            <span className="text-[11px] text-slate-500">
+              Triggered explicitly only when upgrading an existing model (Train &amp; Run)
+            </span>
+          </div>
+          {modelBackups.length === 0 ? (
+            <p className="p-4 text-center text-xs text-slate-500">
+              No model upgrade backups yet. Select an existing model in Train &amp; Run and enable
+              <strong> Backup before upgrade</strong> to create a verified copy across Drive A &amp; B.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-white text-slate-500 border-b border-slate-200">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Model</th>
+                    <th className="px-3 py-2 font-medium">Version</th>
+                    <th className="px-3 py-2 font-medium">Accounts</th>
+                    <th className="px-3 py-2 font-medium text-right">Size</th>
+                    <th className="px-3 py-2 font-medium">SHA-256</th>
+                    <th className="px-3 py-2 font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 tabular-nums">
+                  {modelBackups.map((b) => (
+                    <tr key={b.id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 max-w-[190px] truncate">
+                        <span className="font-medium text-slate-900">{b.modelName}</span>
+                        <span className="block font-mono text-[10px] text-slate-400 truncate">{b.modelId}</span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
+                        v{b.modelVersion} → v{b.targetUpgradeVersion}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-blue-700 whitespace-nowrap">
+                        {b.backupAccountSlot
+                          ? `${b.primaryAccountSlot} + ${b.backupAccountSlot}`
+                          : b.primaryAccountSlot}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                        {formatBytes(b.sizeBytes)}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[10px] text-slate-500">
+                        {b.sha256 ? `${b.sha256.slice(0, 12)}…` : '—'}
+                      </td>
+                      <td className="px-3 py-2 text-[10px] font-semibold uppercase whitespace-nowrap" title={b.error}>
+                        <span
+                          className={
+                            b.status === 'completed'
+                              ? 'text-emerald-700'
+                              : b.status === 'needs-second-account'
+                                ? 'text-amber-700'
+                                : 'text-red-700'
+                          }
+                        >
+                          {b.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
@@ -575,91 +854,31 @@ export function StorageView({
                     <th className="px-3 py-2 font-medium text-right">Size</th>
                     <th className="px-3 py-2 font-medium">SHA-256</th>
                     <th className="px-3 py-2 font-medium">Status</th>
-                    <th className="px-3 py-2 font-medium">Backup</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 tabular-nums">
-                  {filteredIndex.map((entry) => {
-                    const canRetryMirror =
-                      entry.copyRole !== 'backup' &&
-                      (entry.backupStatus === 'failed' ||
-                        entry.backupStatus === 'pending' ||
-                        entry.backupStatus === 'needs-second-account');
-                    return (
-                      <tr key={entry.id} className="hover:bg-slate-50">
-                        <td className="px-3 py-2 font-medium text-slate-900 max-w-[200px] truncate">
-                          {entry.fileName}
-                        </td>
-                        <td className="px-3 py-2 font-mono font-bold text-blue-700">
-                          {entry.accountSlot}
-                        </td>
-                        <td className="px-3 py-2 uppercase text-[10px] text-slate-600">
-                          {entry.category}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
-                          {formatBytes(entry.sizeBytes)}
-                        </td>
-                        <td className="px-3 py-2 font-mono text-[10px] text-slate-500">
-                          {entry.sha256 ? `${entry.sha256.slice(0, 12)}…` : '—'}
-                        </td>
-                        <td className="px-3 py-2 text-[10px] font-semibold uppercase text-emerald-700">
-                          {entry.uploadStatus}
-                        </td>
-                        <td className="px-3 py-2 text-[10px] whitespace-nowrap">
-                          {entry.copyRole === 'backup' ? (
-                            <span className="font-medium text-slate-600">
-                              Mirror of {entry.primaryAccountSlot || '?'}
-                            </span>
-                          ) : entry.backupStatus === 'completed' ? (
-                            <span className="font-semibold text-emerald-700">
-                              → {entry.backupAccountSlot}: Verified
-                            </span>
-                          ) : entry.backupStatus === 'needs-second-account' ? (
-                            <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium" title={entry.backupError}>
-                              Needs 2nd acct
-                              {bothDrivesConnected && (
-                                <button
-                                  type="button"
-                                  onClick={() => onRetryMirrorBackup(entry)}
-                                  className="text-blue-700 font-semibold hover:underline"
-                                >
-                                  Mirror
-                                </button>
-                              )}
-                            </span>
-                          ) : entry.backupStatus === 'failed' ? (
-                            <span className="inline-flex items-center gap-1.5 text-red-700 font-semibold" title={entry.backupError}>
-                              Failed
-                              {canRetryMirror && bothDrivesConnected && (
-                                <button
-                                  type="button"
-                                  onClick={() => onRetryMirrorBackup(entry)}
-                                  className="text-blue-700 hover:underline"
-                                >
-                                  Retry
-                                </button>
-                              )}
-                            </span>
-                          ) : entry.backupStatus === 'pending' ? (
-                            <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium" title={entry.backupError}>
-                              Pending
-                              {canRetryMirror && bothDrivesConnected && (
-                                <button
-                                  type="button"
-                                  onClick={() => onRetryMirrorBackup(entry)}
-                                  className="text-blue-700 font-semibold hover:underline"
-                                >
-                                  Mirror
-                                </button>
-                              )}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {filteredIndex.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-medium text-slate-900 max-w-[200px] truncate">
+                        {entry.fileName}
+                      </td>
+                      <td className="px-3 py-2 font-mono font-bold text-blue-700">
+                        {entry.accountSlot}
+                      </td>
+                      <td className="px-3 py-2 uppercase text-[10px] text-slate-600">
+                        {entry.category}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                        {formatBytes(entry.sizeBytes)}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[10px] text-slate-500">
+                        {entry.sha256 ? `${entry.sha256.slice(0, 12)}…` : '—'}
+                      </td>
+                      <td className="px-3 py-2 text-[10px] font-semibold uppercase text-emerald-700">
+                        {entry.uploadStatus}
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -824,10 +1043,10 @@ export function StorageView({
           })}
         </div>
 
-        <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
+        <div className="space-y-1.5 pt-2 border-t border-slate-100 text-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <label htmlFor="alloc-strategy" className="font-medium text-slate-600">
-              Storage strategy (uploads &amp; shard tracking)
+              Storage allocation strategy
             </label>
             <select
               id="alloc-strategy"
@@ -835,16 +1054,14 @@ export function StorageView({
               onChange={(e) => onChangeStrategy(e.target.value as AllocationStrategy)}
               className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
             >
-              <option value="auto-shard">Auto-Shard Evenly</option>
+              <option value="auto-shard">Auto-Shard Distributed</option>
               <option value="fill-primary">Fill Primary First</option>
-              <option value="mirror-backup">Mirror Backup</option>
             </select>
           </div>
-          {strategy === 'mirror-backup' && !bothDrivesConnected && (
-            <p className="text-[11px] text-amber-700">
-              Mirror Backup copies each upload to both Account A and Account B with SHA-256 verification. Connect a second Google Drive account above to activate mirroring.
-            </p>
-          )}
+          <p className="text-[11px] text-slate-500">
+            Normal uploads, datasets, saves, and Sync All never create duplicate mirror copies.
+            Mirror backup is only available explicitly when upgrading an existing model.
+          </p>
         </div>
       </section>
 

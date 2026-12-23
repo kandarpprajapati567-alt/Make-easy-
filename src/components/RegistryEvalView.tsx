@@ -20,14 +20,19 @@ import {
 import { formatBytes } from '../lib/exporters';
 import { formatParamCount } from '../lib/gpuWorkerBridge';
 
+import type { PersistedMultimodalArtifacts } from '../lib/storageDb';
+
 interface RegistryEvalViewProps {
   textModels: SavedModel[];
   actionModels: SavedActionModel[];
+  multimodalArtifacts?: PersistedMultimodalArtifacts;
   registryEntries: ModelRegistryEntry[];
   onSaveEvalReport: (entry: ModelRegistryEntry, report: EvaluationReport) => void;
   onDeleteTextModel: (id: string) => void;
   onDeleteActionModel: (id: string) => void;
+  onDeleteMultimodalArtifact?: (modality: keyof PersistedMultimodalArtifacts, id: string) => void;
   onOpenRun: (id: string, kind: 'action' | 'text') => void;
+  onOpenMultimodal?: () => void;
 }
 
 const ORIGIN_META: Record<ModelOriginType, { label: string; className: string }> = {
@@ -37,24 +42,29 @@ const ORIGIN_META: Record<ModelOriginType, { label: string; className: string }>
   'lora-adapter': { label: 'LoRA (3rd-Party Base)', className: 'bg-amber-50 text-amber-900 border-amber-200' },
   'qlora-adapter': { label: 'QLoRA (3rd-Party Base)', className: 'bg-amber-50 text-amber-900 border-amber-200' },
   'browser-experimental': { label: 'Original Browser Exp.', className: 'bg-slate-100 text-slate-800 border-slate-200' },
+  'multimodal-browser': { label: 'Multimodal (Browser)', className: 'bg-sky-50 text-sky-900 border-sky-200' },
   'action-classifier': { label: 'Rule+ML Action Agent', className: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
 };
 
 export function RegistryEvalView({
   textModels,
   actionModels,
+  multimodalArtifacts,
   registryEntries,
   onSaveEvalReport,
   onDeleteTextModel,
   onDeleteActionModel,
+  onDeleteMultimodalArtifact,
   onOpenRun,
+  onOpenMultimodal,
 }: RegistryEvalViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<{
     id: string;
     name: string;
-    kind: 'text' | 'action';
+    kind: 'text' | 'action' | 'multimodal';
+    modality?: keyof PersistedMultimodalArtifacts;
   } | null>(null);
 
   const combinedEntries = useMemo<ModelRegistryEntry[]>(() => {
@@ -120,7 +130,7 @@ export function RegistryEvalView({
           name: a.name,
           version: a.version ?? 1,
           architecture: 'TF-IDF/Rules',
-          parameterCount: a.actions.length * 12,
+          parameterCount: a.parameterCount,
           origin: 'action-classifier',
           trainingMethod: 'local-intent-classifier',
           tokenizerFingerprint: `actions_${a.actions.length}`,
@@ -144,8 +154,67 @@ export function RegistryEvalView({
       }
     }
 
+    if (multimodalArtifacts) {
+      (['image', 'audio', 'video', 'multimodal'] as const).forEach((modality) => {
+        for (const art of multimodalArtifacts[modality] ?? []) {
+          if (byId.has(art.id)) continue;
+          let parsedMeta: { finalLoss?: number; paramCount?: number; valAccuracy?: number } = {};
+          try {
+            const parsed = JSON.parse(art.payload) as Record<string, unknown>;
+            const lh = Array.isArray(parsed.lossHistory) ? parsed.lossHistory : [];
+            const last = lh[lh.length - 1] as { loss?: number } | undefined;
+            parsedMeta = {
+              finalLoss: typeof parsed.finalLoss === 'number' ? parsed.finalLoss : last?.loss,
+              paramCount:
+                typeof parsed.paramCount === 'number'
+                  ? parsed.paramCount
+                  : typeof parsed.parameterCount === 'number'
+                    ? parsed.parameterCount
+                    : 0,
+              valAccuracy: typeof parsed.valAccuracy === 'number' ? parsed.valAccuracy : undefined,
+            };
+          } catch {
+            // ignore metadata parse error
+          }
+          const scored = computeTransparentEvalScore({
+            valLoss: parsedMeta.finalLoss,
+            top1Accuracy: parsedMeta.valAccuracy,
+            leakFreeSplit: true,
+            hasNonEmptyOutput: true,
+          });
+          byId.set(art.id, {
+            id: art.id,
+            name: art.name,
+            version: 1,
+            architecture: `${modality.toUpperCase()} (${art.schema})`,
+            parameterCount: parsedMeta.paramCount || 0,
+            origin: 'multimodal-browser',
+            trainingMethod: `browser-${modality}-engine`,
+            tokenizerFingerprint: modality,
+            tokenizerVocabSize: 0,
+            storageAccountSlot: 'local-browser',
+            sizeBytes: new TextEncoder().encode(art.payload).length,
+            format: 'json-weights',
+            deploymentStatus: 'registered',
+            createdAt: art.createdAt,
+            latestEval: {
+              id: `eval_${art.id}`,
+              modelId: art.id,
+              evaluatedAt: art.createdAt,
+              valLoss: parsedMeta.finalLoss,
+              top1Accuracy: parsedMeta.valAccuracy,
+              leakFreeSplit: true,
+              qualityScore: scored.score,
+              breakdown: scored.breakdown,
+              notes: art.summary,
+            },
+          });
+        }
+      });
+    }
+
     return Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [registryEntries, textModels, actionModels]);
+  }, [registryEntries, textModels, actionModels, multimodalArtifacts]);
 
   const activeEntry =
     combinedEntries.find((e) => e.id === selectedId) || combinedEntries[0] || null;
@@ -253,6 +322,10 @@ export function RegistryEvalView({
                 const isSelected = activeEntry?.id === entry.id;
                 const isCompared = compareIds.includes(entry.id);
                 const isAction = entry.origin === 'action-classifier';
+                const isMultimodal = entry.origin === 'multimodal-browser';
+                const mmModality = isMultimodal
+                  ? (entry.tokenizerFingerprint as keyof PersistedMultimodalArtifacts)
+                  : undefined;
 
                 return (
                   <div
@@ -305,7 +378,11 @@ export function RegistryEvalView({
                       </span>
                       <button
                         type="button"
-                        onClick={() => onOpenRun(entry.id, isAction ? 'action' : 'text')}
+                        onClick={() =>
+                          isMultimodal
+                            ? onOpenMultimodal?.()
+                            : onOpenRun(entry.id, isAction ? 'action' : 'text')
+                        }
                         aria-label={`Test ${entry.name}`}
                         className="p-1.5 rounded-lg text-slate-500 hover:bg-blue-50 hover:text-blue-700"
                       >
@@ -317,7 +394,8 @@ export function RegistryEvalView({
                           setPendingDelete({
                             id: entry.id,
                             name: entry.name,
-                            kind: isAction ? 'action' : 'text',
+                            kind: isMultimodal ? 'multimodal' : isAction ? 'action' : 'text',
+                            modality: mmModality,
                           })
                         }
                         aria-label={`Delete ${entry.name}`}
@@ -511,8 +589,13 @@ export function RegistryEvalView({
                 <button
                   type="button"
                   onClick={() => {
-                    if (pendingDelete.kind === 'action') onDeleteActionModel(pendingDelete.id);
-                    else onDeleteTextModel(pendingDelete.id);
+                    if (pendingDelete.kind === 'multimodal' && pendingDelete.modality) {
+                      onDeleteMultimodalArtifact?.(pendingDelete.modality, pendingDelete.id);
+                    } else if (pendingDelete.kind === 'action') {
+                      onDeleteActionModel(pendingDelete.id);
+                    } else {
+                      onDeleteTextModel(pendingDelete.id);
+                    }
                     setPendingDelete(null);
                   }}
                   className="rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700"

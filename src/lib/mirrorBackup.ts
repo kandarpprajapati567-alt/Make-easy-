@@ -1,39 +1,41 @@
-import type { AllocationStrategy } from '../types';
+import type { SavedModel } from '../types';
 import type { DriveAccountSlot } from './firebaseAuth';
-import {
-  classifyAssetCategory,
-  findDuplicateBySha256,
-  type CloudFileIndexEntry,
-  type DriveFileItem,
-} from './googleDrive';
+import type { CloudFileIndexEntry, DriveFileItem } from './googleDrive';
 
-export type MirrorBackupStatus = 'completed' | 'pending' | 'failed' | 'needs-second-account';
+export type ModelBackupStatus = 'completed' | 'failed' | 'needs-second-account';
 
-export interface MirrorUploadResponse {
+export interface ModelBackupRecord {
+  id: string;
+  modelId: string;
+  modelName: string;
+  modelVersion: number;
+  targetUpgradeVersion: number;
+  filename: string;
+  primaryAccountSlot: DriveAccountSlot;
+  primaryEmail: string;
+  primaryDriveFileId?: string;
+  backupAccountSlot?: DriveAccountSlot;
+  backupEmail?: string;
+  backupDriveFileId?: string;
+  sizeBytes: number;
+  sha256: string;
+  status: ModelBackupStatus;
+  error?: string;
+  createdAt: string;
+  verifiedAt?: string;
+}
+
+export interface BackupUploadResponse {
   file: DriveFileItem;
   sha256: string;
 }
 
-export type SlotUploadFn = (
+export type BackupSlotUploadFn = (
   slot: DriveAccountSlot,
   filename: string,
   data: Blob | Uint8Array,
   mimeType: string
-) => Promise<MirrorUploadResponse>;
-
-export type SlotDownloadFn = (
-  slot: DriveAccountSlot,
-  driveFileId: string
-) => Promise<{ blob: Blob; sha256: string }>;
-
-export interface MirrorUploadResult {
-  primaryEntry: CloudFileIndexEntry;
-  backupEntry: CloudFileIndexEntry | null;
-  primaryReused: boolean;
-  backupReused: boolean;
-  backupStatus: MirrorBackupStatus | 'not-requested';
-  message: string;
-}
+) => Promise<BackupUploadResponse>;
 
 /**
  * Returns a connected Google Drive slot different from the primary slot, or null if none exists.
@@ -62,15 +64,24 @@ export function verifyBackupCopy(params: {
     return { ok: false, reason: 'Backup upload did not return a Drive file ID.' };
   }
   if (backupFile.id === primaryFileId) {
-    return { ok: false, reason: 'Backup copy resolved to the same Drive file ID as the primary copy.' };
+    return {
+      ok: false,
+      reason: 'Backup copy resolved to the same Drive file ID as the primary copy.',
+    };
   }
   const expectedHash = primarySha256.trim().toLowerCase();
   const actualHash = (backupSha256 || backupFile.sha256 || '').trim().toLowerCase();
   if (!expectedHash || !actualHash) {
-    return { ok: false, reason: 'Missing SHA-256 checksum required to verify the backup copy.' };
+    return {
+      ok: false,
+      reason: 'Missing SHA-256 checksum required to verify the backup copy.',
+    };
   }
   if (expectedHash !== actualHash) {
-    return { ok: false, reason: 'Backup SHA-256 checksum did not match the primary file.' };
+    return {
+      ok: false,
+      reason: 'Backup SHA-256 checksum did not match the primary model backup.',
+    };
   }
   if (
     typeof primarySizeBytes === 'number' &&
@@ -85,57 +96,38 @@ export function verifyBackupCopy(params: {
   return { ok: true };
 }
 
-function makeEntryId(): string {
-  return `idx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function buildEntry(params: {
-  slot: DriveAccountSlot;
-  email: string;
-  file: DriveFileItem;
-  sha256: string;
-  version?: number;
-  copyRole?: 'primary' | 'backup';
-  originalFileId?: string;
-  primaryAccountSlot?: DriveAccountSlot;
-  backupAccountSlot?: DriveAccountSlot;
-  backupDriveFileId?: string;
-  backupStatus?: MirrorBackupStatus;
-  backupError?: string;
-  backupVerifiedAt?: string;
-  existingId?: string;
-  createdAt?: string;
-}): CloudFileIndexEntry {
-  const now = new Date().toISOString();
-  return {
-    id: params.existingId ?? makeEntryId(),
-    driveFileId: params.file.id,
-    accountSlot: params.slot,
-    accountEmail: params.email || `Account ${params.slot}`,
-    fileName: params.file.name,
-    category: classifyAssetCategory(params.file.name),
-    mimeType: params.file.mimeType,
-    sizeBytes: params.file.sizeBytes,
-    sha256: params.sha256,
-    version: params.version ?? 1,
-    uploadStatus: 'completed',
-    createdAt: params.createdAt ?? now,
-    lastVerifiedAt: now,
-    webViewLink: params.file.webViewLink,
-    copyRole: params.copyRole,
-    originalFileId: params.originalFileId,
-    primaryAccountSlot: params.primaryAccountSlot,
-    backupAccountSlot: params.backupAccountSlot,
-    backupDriveFileId: params.backupDriveFileId,
-    backupStatus: params.backupStatus,
-    backupError: params.backupError,
-    backupVerifiedAt: params.backupVerifiedAt,
+/**
+ * Serializes a complete recoverable SavedModel artifact (weights, tokenizer, config,
+ * metrics, roundHistory, and version metadata) so the previous version can always be restored.
+ */
+export function serializeModelBackupArtifact(model: SavedModel): {
+  filename: string;
+  json: string;
+  bytes: Uint8Array;
+} {
+  const slug =
+    model.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 60) || 'model';
+  const ver = model.version ?? 1;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `${slug}-v${ver}-upgrade-backup-${stamp}.json`;
+  const payload = {
+    schema: 'modelfoundry-model-backup-v1',
+    backedUpAt: new Date().toISOString(),
+    modelId: model.id,
+    modelVersion: ver,
+    model,
   };
+  const json = JSON.stringify(payload, null, 2);
+  const bytes = new TextEncoder().encode(json);
+  return { filename, json, bytes };
 }
 
 /**
- * Upserts primary/backup index entries by (accountSlot, driveFileId) so repeated
- * operations update mirror metadata in place rather than duplicating rows.
+ * Upserts cloud file index entries by (accountSlot, driveFileId) without duplicating rows.
  */
 export function mergeCloudIndexEntries(
   existing: CloudFileIndexEntry[],
@@ -157,437 +149,308 @@ export function mergeCloudIndexEntries(
 }
 
 /**
- * Uploads an artifact according to the selected storage strategy.
- * - For 'auto-shard' and 'fill-primary': uploads to primarySlot only (unchanged behavior).
- * - For 'mirror-backup': uploads to primarySlot AND creates a verified duplicate copy
- *   on another connected Drive account, with SHA-256 duplicate prevention and
- *   partial-failure safety so the primary copy is never lost if backup fails.
+ * Creates an explicit, versioned, dual-account verified backup of an EXISTING model
+ * immediately before upgrading it. Never called for new models, normal saves, datasets,
+ * action models, or Sync All. Always writes a fresh timestamped filename so previous
+ * backups are never overwritten.
  */
-export async function uploadWithMirrorBackup(params: {
-  strategy: AllocationStrategy;
-  primarySlot: DriveAccountSlot;
+export async function backupModelBeforeUpgrade(params: {
+  model: SavedModel;
+  primarySlot?: DriveAccountSlot;
   connectedSlots: DriveAccountSlot[];
   accountEmails: Partial<Record<DriveAccountSlot, string>>;
-  existingIndex: CloudFileIndexEntry[];
-  filename: string;
-  data: Blob | Uint8Array;
-  mimeType: string;
-  sha256Hint?: string;
-  version?: number;
-  uploadFn: SlotUploadFn;
-}): Promise<MirrorUploadResult> {
-  const {
-    strategy,
-    primarySlot,
-    connectedSlots,
-    accountEmails,
-    existingIndex,
-    filename,
-    data,
-    mimeType,
-    sha256Hint,
-    version = 1,
-    uploadFn,
-  } = params;
+  uploadFn: BackupSlotUploadFn;
+}): Promise<{
+  record: ModelBackupRecord;
+  indexEntries: CloudFileIndexEntry[];
+}> {
+  const { model, connectedSlots, accountEmails, uploadFn } = params;
+  const modelVersion = model.version ?? 1;
+  const targetUpgradeVersion = modelVersion + 1;
+  const now = new Date().toISOString();
+  const backupId = `mbkp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-  const isMirror = strategy === 'mirror-backup';
+  const primarySlot = params.primarySlot && connectedSlots.includes(params.primarySlot)
+    ? params.primarySlot
+    : connectedSlots[0];
 
-  // Step 1: Resolve primary copy (reuse existing identical SHA-256 copy if already uploaded)
-  let primaryEntry: CloudFileIndexEntry;
-  let primaryReused = false;
-  const existingPrimary = sha256Hint
-    ? findDuplicateBySha256(existingIndex, sha256Hint, primarySlot)
-    : undefined;
-
-  if (existingPrimary) {
-    primaryReused = true;
-    primaryEntry = {
-      ...existingPrimary,
-      copyRole: isMirror ? 'primary' : existingPrimary.copyRole,
-      originalFileId: isMirror ? existingPrimary.driveFileId : existingPrimary.originalFileId,
-      primaryAccountSlot: isMirror ? primarySlot : existingPrimary.primaryAccountSlot,
-    };
-  } else {
-    const primaryUpload = await uploadFn(primarySlot, filename, data, mimeType);
-    const primarySha = primaryUpload.sha256 || primaryUpload.file.sha256 || sha256Hint || '';
-    primaryEntry = buildEntry({
-      slot: primarySlot,
-      email: accountEmails[primarySlot] || `Account ${primarySlot}`,
-      file: primaryUpload.file,
-      sha256: primarySha,
-      version,
-      copyRole: isMirror ? 'primary' : undefined,
-      originalFileId: isMirror ? primaryUpload.file.id : undefined,
-      primaryAccountSlot: isMirror ? primarySlot : undefined,
-    });
-  }
-
-  // Leave auto-shard and fill-primary completely unchanged (single-target upload)
-  if (!isMirror) {
+  if (!primarySlot) {
     return {
-      primaryEntry,
-      backupEntry: null,
-      primaryReused,
-      backupReused: false,
-      backupStatus: 'not-requested',
-      message: primaryReused
-        ? `Duplicate skipped — "${filename}" already exists on Account ${primarySlot}.`
-        : `Uploaded "${primaryEntry.fileName}" to Account ${primarySlot}.`,
+      record: {
+        id: backupId,
+        modelId: model.id,
+        modelName: model.name,
+        modelVersion,
+        targetUpgradeVersion,
+        filename: '',
+        primaryAccountSlot: 'A',
+        primaryEmail: '',
+        sizeBytes: 0,
+        sha256: '',
+        status: 'needs-second-account',
+        error: 'No Google Drive accounts connected. Connect Account A and Account B in Cloud Storage to back up before upgrading.',
+        createdAt: now,
+      },
+      indexEntries: [],
     };
   }
 
-  // Step 2: Check for a second independent connected account
+  const { filename, bytes } = serializeModelBackupArtifact(model);
   const backupSlot = getBackupTargetSlot(primarySlot, connectedSlots);
-  if (!backupSlot) {
-    const msg =
-      `Primary saved to Account ${primarySlot}. Mirror backup requires a second connected Google Drive account — connect Account ${primarySlot === 'A' ? 'B' : 'A'} to mirror this file.`;
-    return {
-      primaryEntry: {
-        ...primaryEntry,
-        copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
-        primaryAccountSlot: primarySlot,
-        backupAccountSlot: undefined,
-        backupDriveFileId: undefined,
-        backupStatus: 'needs-second-account',
-        backupError: 'Connect a second Google Drive account to create a mirror backup.',
-        backupVerifiedAt: undefined,
-      },
-      backupEntry: null,
-      primaryReused,
-      backupReused: false,
-      backupStatus: 'needs-second-account',
-      message: msg,
-    };
-  }
+  const indexEntries: CloudFileIndexEntry[] = [];
 
-  // Step 3: Duplicate guard on the backup account — avoid uploading duplicate copies on retries
-  const existingBackup = primaryEntry.sha256
-    ? findDuplicateBySha256(existingIndex, primaryEntry.sha256, backupSlot)
-    : undefined;
-
-  if (existingBackup) {
-    const verified = verifyBackupCopy({
-      primaryFileId: primaryEntry.driveFileId,
-      primarySha256: primaryEntry.sha256,
-      primarySizeBytes: primaryEntry.sizeBytes,
-      backupFile: {
-        id: existingBackup.driveFileId,
-        name: existingBackup.fileName,
-        mimeType: existingBackup.mimeType,
-        sizeBytes: existingBackup.sizeBytes,
-        modifiedTime: existingBackup.lastVerifiedAt,
-        sha256: existingBackup.sha256,
-        webViewLink: existingBackup.webViewLink,
-      },
-      backupSha256: existingBackup.sha256,
-    });
-
-    if (verified.ok) {
-      const now = new Date().toISOString();
-      const linkedPrimary: CloudFileIndexEntry = {
-        ...primaryEntry,
-        copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
-        primaryAccountSlot: primarySlot,
-        backupAccountSlot: backupSlot,
-        backupDriveFileId: existingBackup.driveFileId,
-        backupStatus: 'completed',
-        backupError: undefined,
-        backupVerifiedAt: now,
-      };
-      const linkedBackup: CloudFileIndexEntry = {
-        ...existingBackup,
-        copyRole: 'backup',
-        originalFileId: primaryEntry.driveFileId,
-        primaryAccountSlot: primarySlot,
-        backupAccountSlot: backupSlot,
-        backupStatus: 'completed',
-        backupError: undefined,
-        backupVerifiedAt: now,
-        lastVerifiedAt: now,
-      };
-      return {
-        primaryEntry: linkedPrimary,
-        backupEntry: linkedBackup,
-        primaryReused,
-        backupReused: true,
-        backupStatus: 'completed',
-        message: primaryReused
-          ? `Already mirrored: verified copy exists on Account ${primarySlot} and Account ${backupSlot}.`
-          : `Primary saved to Account ${primarySlot}. Existing verified backup reused on Account ${backupSlot} (no duplicate created).`,
-      };
-    }
-  }
-
-  // Step 4: Upload genuine duplicate copy to backupSlot and verify integrity
+  // Step 1: Upload complete recoverable artifact to primary Drive account
+  let primaryUpload: BackupUploadResponse;
   try {
-    const backupUpload = await uploadFn(backupSlot, filename, data, mimeType);
-    const backupSha = backupUpload.sha256 || backupUpload.file.sha256 || '';
-    const check = verifyBackupCopy({
-      primaryFileId: primaryEntry.driveFileId,
-      primarySha256: primaryEntry.sha256,
-      primarySizeBytes: primaryEntry.sizeBytes,
-      backupFile: backupUpload.file,
-      backupSha256: backupSha,
-    });
-
-    if (!check.ok) {
-      return {
-        primaryEntry: {
-          ...primaryEntry,
-          copyRole: 'primary',
-          originalFileId: primaryEntry.driveFileId,
-          primaryAccountSlot: primarySlot,
-          backupAccountSlot: backupSlot,
-          backupDriveFileId: backupUpload.file.id || undefined,
-          backupStatus: 'failed',
-          backupError: check.reason,
-          backupVerifiedAt: undefined,
-        },
-        backupEntry: null,
-        primaryReused,
-        backupReused: false,
-        backupStatus: 'failed',
-        message: `Primary saved safely to Account ${primarySlot}. Backup verification on Account ${backupSlot} failed: ${check.reason}`,
-      };
-    }
-
-    const now = new Date().toISOString();
-    const linkedPrimary: CloudFileIndexEntry = {
-      ...primaryEntry,
-      copyRole: 'primary',
-      originalFileId: primaryEntry.driveFileId,
-      primaryAccountSlot: primarySlot,
-      backupAccountSlot: backupSlot,
-      backupDriveFileId: backupUpload.file.id,
-      backupStatus: 'completed',
-      backupError: undefined,
-      backupVerifiedAt: now,
-    };
-    const linkedBackup = buildEntry({
-      slot: backupSlot,
-      email: accountEmails[backupSlot] || `Account ${backupSlot}`,
-      file: backupUpload.file,
-      sha256: backupSha,
-      version: primaryEntry.version,
-      copyRole: 'backup',
-      originalFileId: primaryEntry.driveFileId,
-      primaryAccountSlot: primarySlot,
-      backupAccountSlot: backupSlot,
-      backupStatus: 'completed',
-      backupVerifiedAt: now,
-    });
-
-    return {
-      primaryEntry: linkedPrimary,
-      backupEntry: linkedBackup,
-      primaryReused,
-      backupReused: false,
-      backupStatus: 'completed',
-      message: primaryReused
-        ? `Primary already on Account ${primarySlot}. Mirror backup uploaded & verified on Account ${backupSlot}.`
-        : `Primary saved to Account ${primarySlot}. Mirror backup verified on Account ${backupSlot}.`,
-    };
+    primaryUpload = await uploadFn(primarySlot, filename, bytes, 'application/json');
   } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Backup upload failed.';
     return {
-      primaryEntry: {
-        ...primaryEntry,
-        copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
+      record: {
+        id: backupId,
+        modelId: model.id,
+        modelName: model.name,
+        modelVersion,
+        targetUpgradeVersion,
+        filename,
         primaryAccountSlot: primarySlot,
-        backupAccountSlot: backupSlot,
-        backupDriveFileId: undefined,
-        backupStatus: 'failed',
-        backupError: reason,
-        backupVerifiedAt: undefined,
+        primaryEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        sizeBytes: bytes.byteLength,
+        sha256: '',
+        status: 'failed',
+        error: `Primary backup upload to Account ${primarySlot} failed: ${err instanceof Error ? err.message : 'Upload error'}`,
+        createdAt: now,
       },
-      backupEntry: null,
-      primaryReused,
-      backupReused: false,
-      backupStatus: 'failed',
-      message: `Primary saved safely to Account ${primarySlot}. Backup to Account ${backupSlot} failed: ${reason}`,
+      indexEntries: [],
     };
   }
-}
 
-/**
- * Mirrors an existing primary CloudFileIndexEntry (e.g. one marked 'needs-second-account',
- * 'pending', or 'failed') onto the other connected Google Drive account without re-uploading
- * the primary copy or creating duplicate backups.
- */
-export async function mirrorExistingPrimaryEntry(params: {
-  primaryEntry: CloudFileIndexEntry;
-  connectedSlots: DriveAccountSlot[];
-  accountEmails: Partial<Record<DriveAccountSlot, string>>;
-  existingIndex: CloudFileIndexEntry[];
-  downloadFn: SlotDownloadFn;
-  uploadFn: SlotUploadFn;
-}): Promise<MirrorUploadResult> {
-  const { primaryEntry, connectedSlots, accountEmails, existingIndex, downloadFn, uploadFn } =
-    params;
-  const primarySlot = primaryEntry.primaryAccountSlot ?? primaryEntry.accountSlot;
-  const backupSlot = getBackupTargetSlot(primarySlot, connectedSlots);
+  const primarySha = primaryUpload.sha256 || primaryUpload.file.sha256 || '';
+  const primarySize = primaryUpload.file.sizeBytes || bytes.byteLength;
 
   if (!backupSlot) {
-    return {
-      primaryEntry: {
-        ...primaryEntry,
-        copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
-        primaryAccountSlot: primarySlot,
-        backupStatus: 'needs-second-account',
-        backupError: 'Connect a second Google Drive account to create a mirror backup.',
-      },
-      backupEntry: null,
-      primaryReused: true,
-      backupReused: false,
+    const msg = `Primary backup saved to Account ${primarySlot}, but creating a verified duplicate requires connecting Account ${primarySlot === 'A' ? 'B' : 'A'}.`;
+    indexEntries.push({
+      id: `idx_${Date.now()}_p`,
+      driveFileId: primaryUpload.file.id,
+      accountSlot: primarySlot,
+      accountEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+      fileName: filename,
+      category: 'backup',
+      mimeType: 'application/json',
+      sizeBytes: primarySize,
+      sha256: primarySha,
+      associationId: `${model.id}@v${modelVersion}`,
+      version: modelVersion,
+      uploadStatus: 'completed',
+      createdAt: now,
+      lastVerifiedAt: now,
+      webViewLink: primaryUpload.file.webViewLink,
+      copyRole: 'primary',
+      originalFileId: primaryUpload.file.id,
+      primaryAccountSlot: primarySlot,
       backupStatus: 'needs-second-account',
-      message: `Mirror backup requires a second connected Drive account (connect Account ${primarySlot === 'A' ? 'B' : 'A'}).`,
+      backupError: msg,
+    });
+    return {
+      record: {
+        id: backupId,
+        modelId: model.id,
+        modelName: model.name,
+        modelVersion,
+        targetUpgradeVersion,
+        filename,
+        primaryAccountSlot: primarySlot,
+        primaryEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        primaryDriveFileId: primaryUpload.file.id,
+        sizeBytes: primarySize,
+        sha256: primarySha,
+        status: 'needs-second-account',
+        error: msg,
+        createdAt: now,
+      },
+      indexEntries,
     };
   }
 
-  // Check duplicate first before even downloading from primary
-  const existingBackup = primaryEntry.sha256
-    ? findDuplicateBySha256(existingIndex, primaryEntry.sha256, backupSlot)
-    : undefined;
-  if (existingBackup) {
-    const check = verifyBackupCopy({
-      primaryFileId: primaryEntry.driveFileId,
-      primarySha256: primaryEntry.sha256,
-      primarySizeBytes: primaryEntry.sizeBytes,
-      backupFile: {
-        id: existingBackup.driveFileId,
-        name: existingBackup.fileName,
-        mimeType: existingBackup.mimeType,
-        sizeBytes: existingBackup.sizeBytes,
-        modifiedTime: existingBackup.lastVerifiedAt,
-        sha256: existingBackup.sha256,
-        webViewLink: existingBackup.webViewLink,
-      },
-      backupSha256: existingBackup.sha256,
-    });
-    if (check.ok) {
-      const now = new Date().toISOString();
-      return {
-        primaryEntry: {
-          ...primaryEntry,
-          copyRole: 'primary',
-          originalFileId: primaryEntry.driveFileId,
-          primaryAccountSlot: primarySlot,
-          backupAccountSlot: backupSlot,
-          backupDriveFileId: existingBackup.driveFileId,
-          backupStatus: 'completed',
-          backupError: undefined,
-          backupVerifiedAt: now,
-        },
-        backupEntry: {
-          ...existingBackup,
-          copyRole: 'backup',
-          originalFileId: primaryEntry.driveFileId,
-          primaryAccountSlot: primarySlot,
-          backupAccountSlot: backupSlot,
-          backupStatus: 'completed',
-          backupError: undefined,
-          backupVerifiedAt: now,
-          lastVerifiedAt: now,
-        },
-        primaryReused: true,
-        backupReused: true,
-        backupStatus: 'completed',
-        message: `Existing verified backup linked on Account ${backupSlot} (no duplicate created).`,
-      };
-    }
-  }
-
+  // Step 2: Upload genuine duplicate copy to the other connected Drive account and verify
   try {
-    const downloaded = await downloadFn(primarySlot, primaryEntry.driveFileId);
-    const effectiveSha = primaryEntry.sha256 || downloaded.sha256;
-    const backupUpload = await uploadFn(
-      backupSlot,
-      primaryEntry.fileName,
-      downloaded.blob,
-      primaryEntry.mimeType
-    );
+    const backupUpload = await uploadFn(backupSlot, filename, bytes, 'application/json');
     const backupSha = backupUpload.sha256 || backupUpload.file.sha256 || '';
     const check = verifyBackupCopy({
-      primaryFileId: primaryEntry.driveFileId,
-      primarySha256: effectiveSha,
-      primarySizeBytes: primaryEntry.sizeBytes,
+      primaryFileId: primaryUpload.file.id,
+      primarySha256: primarySha,
+      primarySizeBytes: primarySize,
       backupFile: backupUpload.file,
       backupSha256: backupSha,
     });
 
     if (!check.ok) {
-      return {
-        primaryEntry: {
-          ...primaryEntry,
-          copyRole: 'primary',
-          originalFileId: primaryEntry.driveFileId,
-          primaryAccountSlot: primarySlot,
-          backupAccountSlot: backupSlot,
-          backupDriveFileId: backupUpload.file.id || undefined,
-          backupStatus: 'failed',
-          backupError: check.reason,
-        },
-        backupEntry: null,
-        primaryReused: true,
-        backupReused: false,
+      indexEntries.push({
+        id: `idx_${Date.now()}_p`,
+        driveFileId: primaryUpload.file.id,
+        accountSlot: primarySlot,
+        accountEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        fileName: filename,
+        category: 'backup',
+        mimeType: 'application/json',
+        sizeBytes: primarySize,
+        sha256: primarySha,
+        associationId: `${model.id}@v${modelVersion}`,
+        version: modelVersion,
+        uploadStatus: 'completed',
+        createdAt: now,
+        lastVerifiedAt: now,
+        webViewLink: primaryUpload.file.webViewLink,
+        copyRole: 'primary',
+        originalFileId: primaryUpload.file.id,
+        primaryAccountSlot: primarySlot,
+        backupAccountSlot: backupSlot,
+        backupDriveFileId: backupUpload.file.id || undefined,
         backupStatus: 'failed',
-        message: `Backup verification on Account ${backupSlot} failed: ${check.reason}`,
+        backupError: check.reason,
+      });
+      return {
+        record: {
+          id: backupId,
+          modelId: model.id,
+          modelName: model.name,
+          modelVersion,
+          targetUpgradeVersion,
+          filename,
+          primaryAccountSlot: primarySlot,
+          primaryEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+          primaryDriveFileId: primaryUpload.file.id,
+          backupAccountSlot: backupSlot,
+          backupEmail: accountEmails[backupSlot] || `Account ${backupSlot}`,
+          backupDriveFileId: backupUpload.file.id || undefined,
+          sizeBytes: primarySize,
+          sha256: primarySha,
+          status: 'failed',
+          error: check.reason,
+          createdAt: now,
+        },
+        indexEntries,
       };
     }
 
-    const now = new Date().toISOString();
-    return {
-      primaryEntry: {
-        ...primaryEntry,
-        sha256: effectiveSha,
+    const verifiedAt = new Date().toISOString();
+    indexEntries.push(
+      {
+        id: `idx_${Date.now()}_p`,
+        driveFileId: primaryUpload.file.id,
+        accountSlot: primarySlot,
+        accountEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        fileName: filename,
+        category: 'backup',
+        mimeType: 'application/json',
+        sizeBytes: primarySize,
+        sha256: primarySha,
+        associationId: `${model.id}@v${modelVersion}`,
+        version: modelVersion,
+        uploadStatus: 'completed',
+        createdAt: now,
+        lastVerifiedAt: verifiedAt,
+        webViewLink: primaryUpload.file.webViewLink,
         copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
+        originalFileId: primaryUpload.file.id,
         primaryAccountSlot: primarySlot,
         backupAccountSlot: backupSlot,
         backupDriveFileId: backupUpload.file.id,
         backupStatus: 'completed',
-        backupError: undefined,
-        backupVerifiedAt: now,
+        backupVerifiedAt: verifiedAt,
       },
-      backupEntry: buildEntry({
-        slot: backupSlot,
-        email: accountEmails[backupSlot] || `Account ${backupSlot}`,
-        file: backupUpload.file,
+      {
+        id: `idx_${Date.now()}_b`,
+        driveFileId: backupUpload.file.id,
+        accountSlot: backupSlot,
+        accountEmail: accountEmails[backupSlot] || `Account ${backupSlot}`,
+        fileName: filename,
+        category: 'backup',
+        mimeType: 'application/json',
+        sizeBytes: backupUpload.file.sizeBytes || primarySize,
         sha256: backupSha,
-        version: primaryEntry.version,
+        associationId: `${model.id}@v${modelVersion}`,
+        version: modelVersion,
+        uploadStatus: 'completed',
+        createdAt: now,
+        lastVerifiedAt: verifiedAt,
+        webViewLink: backupUpload.file.webViewLink,
         copyRole: 'backup',
-        originalFileId: primaryEntry.driveFileId,
+        originalFileId: primaryUpload.file.id,
         primaryAccountSlot: primarySlot,
         backupAccountSlot: backupSlot,
         backupStatus: 'completed',
-        backupVerifiedAt: now,
-      }),
-      primaryReused: true,
-      backupReused: false,
-      backupStatus: 'completed',
-      message: `Mirror backup uploaded & verified on Account ${backupSlot}.`,
+        backupVerifiedAt: verifiedAt,
+      }
+    );
+
+    return {
+      record: {
+        id: backupId,
+        modelId: model.id,
+        modelName: model.name,
+        modelVersion,
+        targetUpgradeVersion,
+        filename,
+        primaryAccountSlot: primarySlot,
+        primaryEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        primaryDriveFileId: primaryUpload.file.id,
+        backupAccountSlot: backupSlot,
+        backupEmail: accountEmails[backupSlot] || `Account ${backupSlot}`,
+        backupDriveFileId: backupUpload.file.id,
+        sizeBytes: primarySize,
+        sha256: primarySha,
+        status: 'completed',
+        createdAt: now,
+        verifiedAt,
+      },
+      indexEntries,
     };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Mirror retry failed.';
-    return {
-      primaryEntry: {
-        ...primaryEntry,
-        copyRole: 'primary',
-        originalFileId: primaryEntry.driveFileId,
-        primaryAccountSlot: primarySlot,
-        backupAccountSlot: backupSlot,
-        backupStatus: 'failed',
-        backupError: reason,
-      },
-      backupEntry: null,
-      primaryReused: true,
-      backupReused: false,
+    const reason = err instanceof Error ? err.message : 'Backup upload failed.';
+    indexEntries.push({
+      id: `idx_${Date.now()}_p`,
+      driveFileId: primaryUpload.file.id,
+      accountSlot: primarySlot,
+      accountEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+      fileName: filename,
+      category: 'backup',
+      mimeType: 'application/json',
+      sizeBytes: primarySize,
+      sha256: primarySha,
+      associationId: `${model.id}@v${modelVersion}`,
+      version: modelVersion,
+      uploadStatus: 'completed',
+      createdAt: now,
+      lastVerifiedAt: now,
+      webViewLink: primaryUpload.file.webViewLink,
+      copyRole: 'primary',
+      originalFileId: primaryUpload.file.id,
+      primaryAccountSlot: primarySlot,
+      backupAccountSlot: backupSlot,
       backupStatus: 'failed',
-      message: `Primary copy remains safe on Account ${primarySlot}. Mirror retry failed: ${reason}`,
+      backupError: reason,
+    });
+    return {
+      record: {
+        id: backupId,
+        modelId: model.id,
+        modelName: model.name,
+        modelVersion,
+        targetUpgradeVersion,
+        filename,
+        primaryAccountSlot: primarySlot,
+        primaryEmail: accountEmails[primarySlot] || `Account ${primarySlot}`,
+        primaryDriveFileId: primaryUpload.file.id,
+        backupAccountSlot: backupSlot,
+        backupEmail: accountEmails[backupSlot] || `Account ${backupSlot}`,
+        sizeBytes: primarySize,
+        sha256: primarySha,
+        status: 'failed',
+        error: `Primary backup saved to Account ${primarySlot}, but backup to Account ${backupSlot} failed: ${reason}`,
+        createdAt: now,
+      },
+      indexEntries,
     };
   }
 }

@@ -48,19 +48,28 @@ test('bpeTokenizer v2 byte fallback: zero <UNK> across unseen Hindi, English, sy
   }, /mismatch/i);
 });
 
-test('engineArchitecture: cleanly separates active text engines from planned future modalities', () => {
+test('engineArchitecture: cleanly separates active engines from Colab-only/planned generation modules', () => {
   const active = listActiveEngines();
   const planned = listPlannedEngines();
   assert.ok(active.some((e) => e.id === 'text-minigpt-scratch'));
   assert.ok(active.some((e) => e.id === 'text-lora-qlora'));
+  assert.ok(active.some((e) => e.id === 'image-classifier'));
+  assert.ok(active.some((e) => e.id === 'audio-classifier'));
+  assert.ok(active.some((e) => e.id === 'video-action-classifier'));
+  assert.ok(active.some((e) => e.id === 'multimodal-clip'));
+
   assert.ok(planned.some((e) => e.modality === 'image-diffusion' && !e.implemented));
   assert.ok(planned.some((e) => e.modality === 'video-generation' && !e.implemented));
   assert.ok(planned.some((e) => e.modality === 'audio-generation' && !e.implemented));
-  assert.ok(planned.some((e) => e.modality === 'multimodal' && !e.implemented));
 
   assert.equal(assertEngineRunnable('text-minigpt-scratch').implemented, true);
+  assert.equal(assertEngineRunnable('image-classifier').implemented, true);
+  assert.equal(assertEngineRunnable('audio-classifier').implemented, true);
+  assert.equal(assertEngineRunnable('video-action-classifier').implemented, true);
+  assert.equal(assertEngineRunnable('multimodal-clip').implemented, true);
   assert.throws(() => assertEngineRunnable('image-diffusion'), /not implemented/i);
   assert.throws(() => assertEngineRunnable('video-generation'), /not implemented/i);
+  assert.throws(() => assertEngineRunnable('audio-generation'), /not implemented/i);
 });
 
 test('experimentTracker: validates MiniGPT config, deterministic hashes, versioning, and comparisons', () => {

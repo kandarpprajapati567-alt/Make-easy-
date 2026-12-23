@@ -24,6 +24,8 @@ interface ModelStudioViewProps {
   facts: VerifiedFact[];
   archConfig: ModelArchitectureConfig;
   selectedGpuId: string;
+  savedBpeTokenizerJson?: string | null;
+  onSaveBpeTokenizer?: (artifactJson: string | null) => void;
   onChangeArchConfig: (cfg: ModelArchitectureConfig) => void;
   onChangeGpuId: (gpuId: string) => void;
   onOpenTrainer: () => void;
@@ -33,6 +35,8 @@ export function ModelStudioView({
   facts,
   archConfig,
   selectedGpuId,
+  savedBpeTokenizerJson = null,
+  onSaveBpeTokenizer,
   onChangeArchConfig,
   onChangeGpuId,
   onOpenTrainer,
@@ -40,8 +44,15 @@ export function ModelStudioView({
   const [tokTargetVocab, setTokTargetVocab] = useState(1024);
   const [tokByteFallback, setTokByteFallback] = useState(true);
   const [tokTestText, setTokTestText] = useState('सौर ऊर्जा (Solar energy) produces clean electricity in 2026!');
-  const [trainedTokJson, setTrainedTokJson] = useState<string | null>(null);
-  const [bpeTokenizer, setBpeTokenizer] = useState<BpeTokenizer | null>(null);
+  const [trainedTokJson, setTrainedTokJson] = useState<string | null>(savedBpeTokenizerJson);
+  const [bpeTokenizer, setBpeTokenizer] = useState<BpeTokenizer | null>(() => {
+    if (!savedBpeTokenizerJson) return null;
+    try {
+      return new BpeTokenizer(JSON.parse(savedBpeTokenizerJson));
+    } catch {
+      return null;
+    }
+  });
   const [tokTrainMs, setTokTrainMs] = useState<number | null>(null);
 
   const selectedGpu =
@@ -99,8 +110,10 @@ export function ModelStudioView({
       : trainBpeTokenizer(texts, tokTargetVocab);
     const dt = performance.now() - t0;
     const tok = new BpeTokenizer(artifact);
+    const serialized = JSON.stringify(artifact);
     setBpeTokenizer(tok);
-    setTrainedTokJson(JSON.stringify(artifact));
+    setTrainedTokJson(serialized);
+    onSaveBpeTokenizer?.(serialized);
     setTokTrainMs(Number(dt.toFixed(1)));
   };
 

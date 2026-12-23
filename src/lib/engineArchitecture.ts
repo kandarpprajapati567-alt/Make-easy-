@@ -1,18 +1,23 @@
 /**
- * Modular Training Engine Plugin Registry
- * Cleanly separates active Text/LLM training engines from future planned modalities
- * (Image Diffusion, Video Generation, Audio Generation, Multimodal).
- * Planned engines are explicitly marked implemented=false and cannot be falsely launched.
+ * Modular Multimodal Training Engine Plugin Registry
+ * Truthfully distinguishes:
+ * - 'active':        End-to-end implemented & trainable right now (browser + Colab PyTorch)
+ * - 'colab-recipe':  Genuine PyTorch architecture/config available for Colab GPU worker (requires GPU packages)
+ * - 'planned':       Not yet runnable; honestly blocked from fake launch
  */
 
 export type TrainingModality =
   | 'text'
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'multimodal'
+  // Backward-compatible legacy aliases
   | 'image-diffusion'
   | 'video-generation'
-  | 'audio-generation'
-  | 'multimodal';
+  | 'audio-generation';
 
-export type EnginePluginStatus = 'active' | 'planned';
+export type EnginePluginStatus = 'active' | 'colab-recipe' | 'planned';
 
 export interface EngineCapabilities {
   configurableArchitecture: boolean;
@@ -23,6 +28,7 @@ export interface EngineCapabilities {
   loraFinetune: boolean;
   evaluationMetrics: boolean;
   gpuRequired: boolean;
+  localBrowserTrainable?: boolean;
 }
 
 export interface TrainingEnginePlugin {
@@ -40,6 +46,7 @@ export interface TrainingEnginePlugin {
 }
 
 export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
+  // ---- TEXT ENGINE ----
   {
     id: 'text-minigpt-scratch',
     name: 'MiniGPT / ModernGPT (From Scratch)',
@@ -49,7 +56,7 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
     version: '3.0.0',
     summary:
       'Configurable decoder-only Transformer (RoPE/RMSNorm/GQA/SwiGLU/Dropout) with multilingual byte-fallback BPE, genuine epoch training, full resumable checkpoints, and top-k/top-p/repetition-penalty sampling.',
-    supportedBackends: ['pytorch-cuda', 'pytorch-mps', 'pytorch-cpu'],
+    supportedBackends: ['pytorch-cuda', 'pytorch-mps', 'pytorch-cpu', 'browser-neural-lite'],
     supportedArtifacts: ['.pt', '.json'],
     capabilities: {
       configurableArchitecture: true,
@@ -60,6 +67,7 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
       loraFinetune: false,
       evaluationMetrics: true,
       gpuRequired: false,
+      localBrowserTrainable: true,
     },
   },
   {
@@ -82,17 +90,67 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
       loraFinetune: true,
       evaluationMetrics: true,
       gpuRequired: true,
+      localBrowserTrainable: false,
+    },
+  },
+
+  // ---- IMAGE ENGINE ----
+  {
+    id: 'image-classifier',
+    name: 'Image Classifier (SpatialEdgeMLP / PyTorch CNN)',
+    modality: 'image',
+    status: 'active',
+    implemented: true,
+    version: '1.0.0',
+    summary:
+      'Real bilinear resize, Sobel edge + RGB histogram features, flip/brightness augmentation, trainable neural classifier with stratified Macro-F1 & confusion matrix locally, plus Conv2d+BatchNorm CNN on Colab GPU.',
+    supportedBackends: ['browser-adam', 'pytorch-cuda'],
+    supportedArtifacts: ['.json', '.pt'],
+    capabilities: {
+      configurableArchitecture: true,
+      bpeTokenizer: false,
+      epochTraining: true,
+      checkpointResume: false,
+      advancedSampling: false,
+      loraFinetune: false,
+      evaluationMetrics: true,
+      gpuRequired: false,
+      localBrowserTrainable: true,
     },
   },
   {
+    id: 'image-detection-seg',
+    name: 'Object Detection & Segmentation (IoU/Dice + Colab DETR/UNet)',
+    modality: 'image',
+    status: 'colab-recipe',
+    implemented: false,
+    version: '0.5.0-colab',
+    summary:
+      'Bounding-box IoU & binary-mask Dice/Pixel-Accuracy evaluation are active locally. Full DETR/YOLOv8/UNet training requires Colab GPU torchvision/ultralytics packages.',
+    supportedBackends: ['pytorch-cuda'],
+    supportedArtifacts: ['.pt', '.onnx'],
+    capabilities: {
+      configurableArchitecture: true,
+      bpeTokenizer: false,
+      epochTraining: false,
+      checkpointResume: false,
+      advancedSampling: false,
+      loraFinetune: false,
+      evaluationMetrics: true,
+      gpuRequired: true,
+      localBrowserTrainable: false,
+    },
+    unsupportedReason: 'Evaluation metrics (IoU/Dice) work locally; full detector/segmentation training runs on Colab GPU with torchvision/ultralytics.',
+  },
+  {
     id: 'image-diffusion',
-    name: 'Image Diffusion Engine (UNet / DiT)',
+    name: 'Image Diffusion Generation (UNet / DiT / SDXL LoRA)',
     modality: 'image-diffusion',
     status: 'planned',
     implemented: false,
     version: '0.1.0-plan',
     summary:
-      'Reserved plugin interface for latent diffusion and LoRA image training pipelines.',
+      'Planned Diffusers LoRA image generation pipeline requiring Colab GPU VRAM and installed diffusers/accelerate packages.',
     supportedBackends: ['pytorch-cuda'],
     supportedArtifacts: ['.safetensors', '.pt'],
     capabilities: {
@@ -104,41 +162,44 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
       loraFinetune: false,
       evaluationMetrics: false,
       gpuRequired: true,
+      localBrowserTrainable: false,
     },
-    unsupportedReason: 'Not yet implemented — planned future module.',
+    unsupportedReason: 'Full latent diffusion generation is not yet executed end-to-end inside this worker.',
   },
+
+  // ---- AUDIO & VOICE ENGINE ----
   {
-    id: 'video-generation',
-    name: 'Video Generation Engine (Spatiotemporal DiT)',
-    modality: 'video-generation',
-    status: 'planned',
-    implemented: false,
-    version: '0.1.0-plan',
+    id: 'audio-classifier',
+    name: 'Audio & Acoustic Classifier (Log-Mel + MFCC / PyTorch CRNN)',
+    modality: 'audio',
+    status: 'active',
+    implemented: true,
+    version: '1.0.0',
     summary:
-      'Reserved plugin interface for frame-sequence diffusion / video adapter fine-tuning.',
-    supportedBackends: ['pytorch-cuda'],
-    supportedArtifacts: ['.safetensors', '.pt'],
+      'Real Hann window + Cooley-Tukey Radix-2 FFT + triangular Mel filterbank + DCT-II MFCC extraction, PCM .wav decoder, trainable spectral classifier with Macro-F1 locally, plus 2D-CNN+BiGRU CRNN on Colab GPU.',
+    supportedBackends: ['browser-adam', 'pytorch-cuda'],
+    supportedArtifacts: ['.json', '.pt'],
     capabilities: {
-      configurableArchitecture: false,
+      configurableArchitecture: true,
       bpeTokenizer: false,
-      epochTraining: false,
+      epochTraining: true,
       checkpointResume: false,
       advancedSampling: false,
       loraFinetune: false,
-      evaluationMetrics: false,
-      gpuRequired: true,
+      evaluationMetrics: true,
+      gpuRequired: false,
+      localBrowserTrainable: true,
     },
-    unsupportedReason: 'Not yet implemented — requires multi-GPU VRAM beyond free Colab T4.',
   },
   {
     id: 'audio-generation',
-    name: 'Audio & Speech Engine (Codec / TTS)',
+    name: 'Speech-to-Text (Whisper LoRA) & Voice/TTS (SpeechT5/XTTS)',
     modality: 'audio-generation',
     status: 'planned',
     implemented: false,
-    version: '0.1.0-plan',
+    version: '0.2.0-plan',
     summary:
-      'Reserved plugin interface for spectrogram, neural audio codec, and TTS training.',
+      'Honest WER & CER evaluation metrics are implemented locally. Full Whisper LoRA ASR and neural TTS waveform training require Colab GPU + torchaudio/whisper.',
     supportedBackends: ['pytorch-cuda'],
     supportedArtifacts: ['.pt', '.safetensors'],
     capabilities: {
@@ -148,20 +209,46 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
       checkpointResume: false,
       advancedSampling: false,
       loraFinetune: false,
-      evaluationMetrics: false,
+      evaluationMetrics: true,
       gpuRequired: true,
+      localBrowserTrainable: false,
     },
-    unsupportedReason: 'Not yet implemented — planned future module.',
+    unsupportedReason: 'WER/CER metrics are live locally; Whisper/TTS training requires Colab GPU packages.',
+  },
+
+  // ---- VIDEO ENGINE ----
+  {
+    id: 'video-action-classifier',
+    name: 'Video Action Recognition (TemporalMotionPool / PyTorch Conv3d)',
+    modality: 'video',
+    status: 'active',
+    implemented: true,
+    version: '1.0.0',
+    summary:
+      'Uniform frame sampling, inter-frame motion energy & directional centroid velocity tracking, trainable temporal-pooling action classifier (Top-1/Top-5/Macro-F1) locally, plus Conv3d spatiotemporal network on Colab GPU.',
+    supportedBackends: ['browser-adam', 'pytorch-cuda'],
+    supportedArtifacts: ['.json', '.pt'],
+    capabilities: {
+      configurableArchitecture: true,
+      bpeTokenizer: false,
+      epochTraining: true,
+      checkpointResume: false,
+      advancedSampling: false,
+      loraFinetune: false,
+      evaluationMetrics: true,
+      gpuRequired: false,
+      localBrowserTrainable: true,
+    },
   },
   {
-    id: 'multimodal-vlm',
-    name: 'Multimodal Engine (Vision + Audio + Text)',
-    modality: 'multimodal',
+    id: 'video-generation',
+    name: 'Video Generation Engine (Spatiotemporal DiT / CogVideoX)',
+    modality: 'video-generation',
     status: 'planned',
     implemented: false,
     version: '0.1.0-plan',
     summary:
-      'Reserved plugin interface for cross-modal projectors fusing vision/audio encoders with LLM decoders.',
+      'Reserved plugin interface for frame-sequence diffusion / video generation fine-tuning.',
     supportedBackends: ['pytorch-cuda'],
     supportedArtifacts: ['.safetensors', '.pt'],
     capabilities: {
@@ -173,8 +260,34 @@ export const TRAINING_ENGINE_REGISTRY: ReadonlyArray<TrainingEnginePlugin> = [
       loraFinetune: false,
       evaluationMetrics: false,
       gpuRequired: true,
+      localBrowserTrainable: false,
     },
-    unsupportedReason: 'Not yet implemented — planned future module.',
+    unsupportedReason: 'Requires multi-GPU VRAM beyond free Colab T4.',
+  },
+
+  // ---- MULTIMODAL ENGINE ----
+  {
+    id: 'multimodal-clip',
+    name: 'Tri-Modal Contrastive Alignment (Text + Image + Audio CLIP-Lite)',
+    modality: 'multimodal',
+    status: 'active',
+    implemented: true,
+    version: '1.0.0',
+    summary:
+      'Real CLIP-style projection heads mapping Text, Image & Audio into a shared L2-normalized embedding space using symmetric InfoNCE contrastive loss, cosine similarity matrix, and Recall@1 evaluation (local + Colab PyTorch DualEncoderCLIP).',
+    supportedBackends: ['browser-infonce', 'pytorch-cuda'],
+    supportedArtifacts: ['.json', '.pt'],
+    capabilities: {
+      configurableArchitecture: true,
+      bpeTokenizer: false,
+      epochTraining: true,
+      checkpointResume: false,
+      advancedSampling: false,
+      loraFinetune: false,
+      evaluationMetrics: true,
+      gpuRequired: false,
+      localBrowserTrainable: true,
+    },
   },
 ];
 
@@ -188,7 +301,7 @@ export function listActiveEngines(): TrainingEnginePlugin[] {
 }
 
 export function listPlannedEngines(): TrainingEnginePlugin[] {
-  return TRAINING_ENGINE_REGISTRY.filter((e) => !e.implemented || e.status === 'planned');
+  return TRAINING_ENGINE_REGISTRY.filter((e) => !e.implemented || e.status !== 'active');
 }
 
 export function getEnginePlugin(engineId: string): TrainingEnginePlugin | undefined {
