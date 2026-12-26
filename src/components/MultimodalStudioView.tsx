@@ -67,8 +67,10 @@ import {
 } from '../lib/gpuWorkerBridge';
 import type { PersistedMultimodalArtifacts, PersistedMultimodalItem } from '../lib/storageDb';
 import type { CollectedMediaPack } from '../lib/parallelAgentWorkflow';
+import type { HfDatasetDetail, MetadataFieldState } from '../lib/metadataNormalizer';
 import { downloadTextFile, slugify } from '../lib/exporters';
 import { LossChart } from './LossChart';
+import { HfDatasetInspector } from './HfDatasetInspector';
 
 interface MultimodalStudioViewProps {
   sharedWorkerUrl?: string;
@@ -87,9 +89,15 @@ interface HfHubItem {
   author: string;
   downloads: number;
   likes: number;
-  pipelineTag?: string;
+  pipelineTag?: string | null;
   gated: boolean;
-  libraryName?: string;
+  libraryName?: string | null;
+  license?: string | null;
+  licenseStatus?: MetadataFieldState;
+  languages?: string[];
+  modalities?: string[];
+  taskCategories?: string[];
+  sourceUrl?: string;
 }
 
 function MelSpectrogramCanvas({ matrix }: { matrix: number[][] }) {
@@ -314,11 +322,15 @@ export function MultimodalStudioView({
   const [hfItems, setHfItems] = useState<HfHubItem[]>([]);
   const [hfBusy, setHfBusy] = useState(false);
   const [hfError, setHfError] = useState<string | null>(null);
+  const [hfDetailLoadingId, setHfDetailLoadingId] = useState<string | null>(null);
+  const [hfOpenDetailId, setHfOpenDetailId] = useState<string | null>(null);
+  const [hfDetailsMap, setHfDetailsMap] = useState<Record<string, HfDatasetDetail>>({});
 
   const handleSearchHf = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setHfBusy(true);
     setHfError(null);
+    setHfOpenDetailId(null);
     try {
       const qs = new URLSearchParams({ kind: hfKind, q: hfQuery, task: hfKind === 'models' ? hfTask : '' });
       const res = await fetch(`/api/hf/search?${qs.toString()}`);
@@ -329,6 +341,27 @@ export function MultimodalStudioView({
       setHfError(err instanceof Error ? err.message : 'Hugging Face Hub search failed.');
     } finally {
       setHfBusy(false);
+    }
+  };
+
+  const handleInspectHfDataset = async (datasetId: string) => {
+    if (hfOpenDetailId === datasetId && hfDetailsMap[datasetId]) {
+      setHfOpenDetailId(null);
+      return;
+    }
+    setHfOpenDetailId(datasetId);
+    setHfError(null);
+    if (hfDetailsMap[datasetId]) return;
+    setHfDetailLoadingId(datasetId);
+    try {
+      const res = await fetch(`/api/hf/dataset?id=${encodeURIComponent(datasetId)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Metadata HTTP ${res.status}`);
+      setHfDetailsMap((prev) => ({ ...prev, [datasetId]: data as HfDatasetDetail }));
+    } catch (err) {
+      setHfError(err instanceof Error ? err.message : 'Could not fetch Hugging Face dataset metadata.');
+    } finally {
+      setHfDetailLoadingId(null);
     }
   };
 
@@ -1351,27 +1384,66 @@ export function MultimodalStudioView({
             {hfError && <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">{hfError}</p>}
             {hfItems.length > 0 && (
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-                {hfItems.map((it) => (
-                  <div key={it.id} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
-                      <a
-                        href={`https://huggingface.co/${hfKind === 'datasets' ? 'datasets/' : ''}${it.id}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 break-all"
-                      >
-                        {it.id}
-                        <ExternalLink className="h-3 w-3 shrink-0" />
-                      </a>
-                      <p className="text-[11px] text-slate-500">
-                        {it.pipelineTag || it.libraryName || hfKind} {it.gated ? '· Gated' : ''}
-                      </p>
+                {hfItems.map((it) => {
+                  const detail = hfDetailsMap[it.id];
+                  const isOpen = hfOpenDetailId === it.id;
+                  const licLabel =
+                    hfKind === 'datasets'
+                      ? it.license ?? (it.licenseStatus === 'unknown' ? 'License unknown' : 'License missing')
+                      : null;
+                  return (
+                    <div key={it.id} className="px-3.5 py-2.5 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <a
+                            href={it.sourceUrl || `https://huggingface.co/${hfKind === 'datasets' ? 'datasets/' : ''}${it.id}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 break-all"
+                          >
+                            {it.id}
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                          </a>
+                          <p className="text-[11px] text-slate-500">
+                            {hfKind === 'datasets'
+                              ? [
+                                  licLabel,
+                                  it.languages?.length ? `Lang: ${it.languages.slice(0, 3).join(', ')}` : null,
+                                  it.modalities?.length ? it.modalities.slice(0, 2).join(', ') : null,
+                                  it.taskCategories?.length ? it.taskCategories.slice(0, 2).join(', ') : null,
+                                  it.gated ? 'Gated' : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')
+                              : `${it.pipelineTag || it.libraryName || hfKind}${it.gated ? ' · Gated' : ''}`}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                            {it.downloads.toLocaleString()} dl · {it.likes} ♥
+                          </span>
+                          {hfKind === 'datasets' && (
+                            <button
+                              type="button"
+                              disabled={hfDetailLoadingId === it.id}
+                              onClick={() => void handleInspectHfDataset(it.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {hfDetailLoadingId === it.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                              {isOpen && detail ? 'Hide Metadata' : 'Inspect Metadata'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {hfKind === 'datasets' && isOpen && detail && (
+                        <HfDatasetInspector
+                          detail={detail}
+                          onClose={() => setHfOpenDetailId(null)}
+                        />
+                      )}
                     </div>
-                    <span className="font-mono text-[11px] text-slate-600 tabular-nums shrink-0">
-                      {it.downloads.toLocaleString()} dl · {it.likes} ♥
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

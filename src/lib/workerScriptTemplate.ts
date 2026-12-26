@@ -72,10 +72,10 @@ ALLOWED_HF_MODELS = {
 app = FastAPI(title="ModelFoundry Secured GPU Worker v3")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https://ais-(dev|pre)-[a-z0-9-]+\\.run\\.app$",
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept"],
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 OUT_DIR = Path(os.environ.get("MODELFOUNDRY_OUT_DIR", "./modelfoundry_runs"))

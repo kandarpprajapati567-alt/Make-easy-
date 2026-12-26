@@ -19,6 +19,12 @@ import type { AgentPlan } from './agentPlatform';
 import type { ExperimentRun } from './experimentTracker';
 import type { DatasetShardManifest } from './autoShard';
 import type { ModelBackupRecord } from './mirrorBackup';
+import type { PhasedTrainingPlan } from './phasedTrainingEngine';
+import type {
+  ImprovementCycleRecord,
+  PreservedModelSnapshot,
+} from './continuousImprovementEngine';
+import type { UnifiedCreationRun } from './unifiedCreationEngine';
 
 const DB_NAME = 'modelfoundry_db_v1';
 const DB_VERSION = 1;
@@ -68,6 +74,10 @@ export interface PersistedWorkspace {
   modelBackups?: ModelBackupRecord[];
   multimodalArtifacts?: PersistedMultimodalArtifacts;
   bpeTokenizerArtifact?: string | null;
+  phasedPlans?: PhasedTrainingPlan[];
+  improvementHistory?: ImprovementCycleRecord[];
+  modelSnapshots?: PreservedModelSnapshot[];
+  unifiedCreationRuns?: UnifiedCreationRun[];
 }
 
 function openDb(): Promise<IDBDatabase> {

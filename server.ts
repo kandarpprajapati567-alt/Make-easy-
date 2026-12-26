@@ -19,6 +19,26 @@ import {
   type CollectedMediaItem,
   type MediaModality,
 } from './src/lib/parallelAgentWorkflow.ts';
+import {
+  classifyLicenseValue,
+  cleanPlainText,
+  cleanWikimediaMetadata,
+  extractHfTagFacets,
+  extractReadmeSummary,
+  inferFormatFromPath,
+  isValidHfRepoId,
+  normalizeHfDatasetSummary,
+  normalizeMimeType,
+  selectBestIaMediaFile,
+  validateMediaMetadata,
+  type HfDatasetDetail,
+  type HfDatasetFile,
+  type HfDatasetSplit,
+  type HfDatasetSummary,
+  type HfFieldKey,
+  type IaFileEntry,
+  type MetadataFieldState,
+} from './src/lib/metadataNormalizer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -74,7 +94,12 @@ function isSafeHttpUrl(raw: string): boolean {
   }
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 8000,
+  extraHeaders?: Record<string, string>,
+  maxBytes = MAX_UPSTREAM_BYTES
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -83,16 +108,22 @@ async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response
       headers: {
         'User-Agent': 'ModelFoundryApp/1.0 (contact: local-studio@example.org)',
         Accept: 'application/json, application/xml, text/xml, text/plain',
+        ...extraHeaders,
       },
     });
     const contentLen = Number(res.headers.get('content-length') || 0);
-    if (contentLen > MAX_UPSTREAM_BYTES) {
-      throw new Error(`Upstream response exceeded ${MAX_UPSTREAM_BYTES} byte safety cap.`);
+    if (contentLen > maxBytes) {
+      throw new Error(`Upstream response exceeded ${maxBytes} byte safety cap.`);
     }
     return res;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function getHfAuthHeaders(): Record<string, string> {
+  const token = process.env.HF_TOKEN?.trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 function decodeXmlEntities(text: string): string {
@@ -563,7 +594,7 @@ async function startServer() {
     }
   });
 
-  // Read-only Hugging Face Hub search proxy (models & datasets across Text, Image, Audio, Video, Multimodal)
+  // Read-only Hugging Face Hub search proxy (models & datasets with validated metadata)
   const hfLimiter = new MemoryRateLimiter(15, 60_000);
   app.get('/api/hf/search', async (req, res) => {
     const key = getClientKey(req);
@@ -597,17 +628,32 @@ async function startServer() {
       const params = new URLSearchParams({ sort: 'downloads', direction: '-1', limit: '10' });
       if (rawQuery) params.set('search', rawQuery);
       if (kind === 'models' && rawTask) params.set('filter', rawTask);
+      if (kind === 'datasets') params.set('full', 'true');
       const url = `https://huggingface.co/api/${kind}?${params.toString()}`;
       if (!isSafeHttpUrl(url)) {
         res.status(400).json({ error: 'Invalid upstream URL.' });
         return;
       }
-      const upstream = await fetchWithTimeout(url, 7000);
+      const upstream = await fetchWithTimeout(url, 8000, getHfAuthHeaders());
       if (!upstream.ok) {
         res.status(502).json({ error: `Hugging Face Hub returned HTTP ${upstream.status}.` });
         return;
       }
       const rawItems = (await upstream.json()) as Array<Record<string, unknown>>;
+      const retrievedAt = new Date().toISOString();
+      if (kind === 'datasets') {
+        const items: HfDatasetSummary[] = (Array.isArray(rawItems) ? rawItems : [])
+          .slice(0, 10)
+          .map((it) => normalizeHfDatasetSummary(it, retrievedAt))
+          .filter((it): it is HfDatasetSummary => it !== null);
+        res.json({
+          kind,
+          items,
+          retrievedAt,
+          downloadStatus: 'search-result-only',
+        });
+        return;
+      }
       const items = (Array.isArray(rawItems) ? rawItems : []).slice(0, 10).map((it) => ({
         id: String(it.id || it.modelId || ''),
         author: String(it.author || '').slice(0, 60),
@@ -616,11 +662,235 @@ async function startServer() {
         pipelineTag: typeof it.pipeline_tag === 'string' ? it.pipeline_tag : undefined,
         gated: Boolean(it.gated),
         libraryName: typeof it.library_name === 'string' ? it.library_name : undefined,
+        sourceUrl: `https://huggingface.co/${encodeURIComponent(String(it.id || it.modelId || ''))}`,
+        retrievedAt,
       })).filter((it) => it.id.length > 0);
-      res.json({ kind, items });
+      res.json({ kind, items, retrievedAt });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Hugging Face Hub search failed.' });
     }
+  });
+
+  // Full read-only Hugging Face dataset metadata, card summary, file listing & splits inspector
+  app.get('/api/hf/dataset', async (req, res) => {
+    const key = getClientKey(req);
+    if (!hfLimiter.check(key).allowed) {
+      res.status(429).json({ error: 'Too many Hugging Face metadata requests. Please wait a moment.' });
+      return;
+    }
+    const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    if (!isValidHfRepoId(rawId)) {
+      res.status(400).json({ error: 'Invalid Hugging Face dataset ID.' });
+      return;
+    }
+    const encodedId = rawId
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const sourceUrl = `https://huggingface.co/datasets/${encodedId}`;
+    const retrievedAt = new Date().toISOString();
+    const authHeaders = getHfAuthHeaders();
+    const partialFailures: string[] = [];
+
+    const [metaRes, treeRes, splitsRes, readmeRes] = await Promise.allSettled([
+      fetchWithTimeout(`https://huggingface.co/api/datasets/${encodedId}`, 8000, authHeaders),
+      fetchWithTimeout(`https://huggingface.co/api/datasets/${encodedId}/tree/main?recursive=true`, 8000, authHeaders),
+      fetchWithTimeout(
+        `https://datasets-server.huggingface.co/splits?dataset=${encodeURIComponent(rawId)}`,
+        8000,
+        authHeaders
+      ),
+      fetchWithTimeout(`https://huggingface.co/datasets/${encodedId}/raw/main/README.md`, 6000, authHeaders, 256 * 1024),
+    ]);
+
+    if (metaRes.status !== 'fulfilled' || !metaRes.value.ok) {
+      const statusMsg =
+        metaRes.status === 'fulfilled'
+          ? `HTTP ${metaRes.value.status}`
+          : metaRes.reason instanceof Error
+            ? metaRes.reason.message
+            : 'Request failed';
+      res.status(metaRes.status === 'fulfilled' && metaRes.value.status === 404 ? 404 : 502).json({
+        error: `Failed to retrieve Hugging Face dataset metadata for "${rawId}" (${statusMsg}).`,
+      });
+      return;
+    }
+
+    const meta = (await metaRes.value.json()) as Record<string, unknown>;
+    const cardData =
+      meta.cardData && typeof meta.cardData === 'object' ? (meta.cardData as Record<string, unknown>) : null;
+    const facets = extractHfTagFacets(meta.tags, cardData);
+
+    // Real file listing from /tree/main (includes exact byte sizes); fallback to siblings without inventing sizes
+    const files: HfDatasetFile[] = [];
+    if (treeRes.status === 'fulfilled' && treeRes.value.ok) {
+      try {
+        const treeData = (await treeRes.value.json()) as Array<{
+          type?: string;
+          path?: string;
+          size?: number;
+          lfs?: { size?: number; oid?: string };
+        }>;
+        for (const entry of Array.isArray(treeData) ? treeData : []) {
+          if (entry.type && entry.type !== 'file') continue;
+          const filePath = typeof entry.path === 'string' ? entry.path.trim() : '';
+          if (!filePath || filePath.includes('..')) continue;
+          const rawSize =
+            typeof entry.lfs?.size === 'number' && entry.lfs.size > 0
+              ? entry.lfs.size
+              : typeof entry.size === 'number' && entry.size > 0
+                ? entry.size
+                : null;
+          const encodedPath = filePath
+            .split('/')
+            .map((seg) => encodeURIComponent(seg))
+            .join('/');
+          files.push({
+            path: filePath,
+            sizeBytes: rawSize,
+            format: inferFormatFromPath(filePath),
+            downloadUrl: `https://huggingface.co/datasets/${encodedId}/resolve/main/${encodedPath}`,
+            lfsSha256: typeof entry.lfs?.oid === 'string' ? entry.lfs.oid : null,
+          });
+        }
+      } catch {
+        partialFailures.push('File tree JSON could not be parsed.');
+      }
+    } else {
+      const reason =
+        treeRes.status === 'fulfilled' ? `HTTP ${treeRes.value.status}` : 'network/timeout';
+      partialFailures.push(`File listing with sizes unavailable (${reason}); falling back to repo siblings without byte sizes.`);
+      const siblings = Array.isArray(meta.siblings) ? (meta.siblings as Array<{ rfilename?: string; size?: number }>) : [];
+      for (const s of siblings) {
+        const rfilename = typeof s.rfilename === 'string' ? s.rfilename.trim() : '';
+        if (!rfilename || rfilename.includes('..')) continue;
+        const encodedPath = rfilename
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        files.push({
+          path: rfilename,
+          sizeBytes: typeof s.size === 'number' && s.size > 0 ? s.size : null,
+          format: inferFormatFromPath(rfilename),
+          downloadUrl: `https://huggingface.co/datasets/${encodedId}/resolve/main/${encodedPath}`,
+          lfsSha256: null,
+        });
+      }
+    }
+
+    // Real splits from Hugging Face datasets-server
+    const splits: HfDatasetSplit[] = [];
+    if (splitsRes.status === 'fulfilled' && splitsRes.value.ok) {
+      try {
+        const splitData = (await splitsRes.value.json()) as {
+          splits?: Array<{ config?: string; split?: string; num_examples?: number }>;
+          error?: string;
+        };
+        if (splitData.error) {
+          partialFailures.push(`Splits API reported: ${cleanPlainText(splitData.error, 140)}`);
+        }
+        for (const sp of Array.isArray(splitData.splits) ? splitData.splits : []) {
+          if (typeof sp.split === 'string' && sp.split.trim()) {
+            splits.push({
+              config: typeof sp.config === 'string' && sp.config.trim() ? sp.config.trim() : 'default',
+              split: sp.split.trim(),
+              numExamples: typeof sp.num_examples === 'number' && sp.num_examples >= 0 ? sp.num_examples : null,
+            });
+          }
+        }
+      } catch {
+        partialFailures.push('Splits response could not be parsed.');
+      }
+    } else {
+      const reason =
+        splitsRes.status === 'fulfilled' ? `HTTP ${splitsRes.value.status}` : 'network/timeout';
+      partialFailures.push(`Available splits could not be retrieved (${reason}).`);
+    }
+
+    // Dataset card summary from README.md (plain text only, YAML frontmatter stripped)
+    let cardSummary: string | null = null;
+    if (readmeRes.status === 'fulfilled' && readmeRes.value.ok) {
+      try {
+        const md = await readmeRes.value.text();
+        cardSummary = extractReadmeSummary(md, 480);
+      } catch {
+        partialFailures.push('Dataset card README could not be read.');
+      }
+    } else if (readmeRes.status === 'fulfilled' && readmeRes.value.status === 404) {
+      partialFailures.push('Dataset card README.md is missing in this repository.');
+    } else {
+      const reason =
+        readmeRes.status === 'fulfilled' ? `HTTP ${readmeRes.value.status}` : 'network/timeout';
+      partialFailures.push(`Dataset card README could not be fetched (${reason}).`);
+    }
+
+    const description =
+      typeof meta.description === 'string' && meta.description.trim()
+        ? cleanPlainText(meta.description, 420)
+        : null;
+
+    const knownSizes = files.filter((f) => f.sizeBytes !== null).map((f) => f.sizeBytes as number);
+    const totalFileBytes =
+      knownSizes.length > 0 ? knownSizes.reduce((acc, n) => acc + n, 0) : null;
+
+    const warnings: string[] = [...partialFailures];
+    if (facets.licenseState !== 'present') warnings.push(`License metadata is ${facets.licenseState}.`);
+    if (facets.languages.length === 0) warnings.push('Language metadata is missing.');
+    if (facets.modalities.length === 0) warnings.push('Modality metadata is missing.');
+    if (facets.taskCategories.length === 0) warnings.push('Task category metadata is missing.');
+    if (files.length === 0) warnings.push('No files reported for main branch.');
+    if (splits.length === 0) warnings.push('No verified splits reported by datasets-server.');
+
+    const fieldStates: Record<HfFieldKey, MetadataFieldState> = {
+      sourceUrl: 'present',
+      license: facets.licenseState,
+      cardSummary: cardSummary || description ? 'present' : 'missing',
+      tags: facets.tags.length > 0 ? 'present' : 'missing',
+      languages: facets.languages.length > 0 ? 'present' : 'missing',
+      modalities: facets.modalities.length > 0 ? 'present' : 'missing',
+      tasks: facets.taskCategories.length > 0 ? 'present' : 'missing',
+      files: files.length > 0 ? 'present' : 'missing',
+      splits: splits.length > 0 ? 'present' : 'missing',
+      retrievedAt: 'present',
+    };
+
+    const detail: HfDatasetDetail = {
+      id: rawId,
+      author:
+        typeof meta.author === 'string' && meta.author.trim()
+          ? meta.author.trim().slice(0, 80)
+          : rawId.includes('/')
+            ? rawId.split('/')[0]
+            : 'Unknown',
+      downloads: Number.isFinite(Number(meta.downloads)) ? Math.max(0, Number(meta.downloads)) : 0,
+      likes: Number.isFinite(Number(meta.likes)) ? Math.max(0, Number(meta.likes)) : 0,
+      pipelineTag: typeof meta.pipeline_tag === 'string' ? meta.pipeline_tag : null,
+      gated: Boolean(meta.gated),
+      libraryName: typeof meta.library_name === 'string' ? meta.library_name : null,
+      license: facets.license,
+      licenseStatus: facets.licenseState,
+      tags: facets.tags,
+      languages: facets.languages,
+      modalities: facets.modalities,
+      taskCategories: facets.taskCategories,
+      description,
+      cardSummary,
+      lastModified: typeof meta.lastModified === 'string' ? meta.lastModified : null,
+      sizeCategory: facets.sizeCategory,
+      totalFileBytes,
+      fileCount: files.length,
+      files: files.slice(0, 120),
+      splits: splits.slice(0, 60),
+      sourceUrl,
+      retrievedAt,
+      metadataStatus: warnings.length > 0 ? 'partial' : 'complete',
+      downloadStatus: 'metadata-fetched',
+      warnings,
+      fieldStates,
+      partialFailures,
+    };
+
+    res.json(detail);
   });
 
   // Free-tier server-side AI Provider Status (never exposes secret values)
@@ -851,7 +1121,7 @@ async function startServer() {
     modality: 'image' | 'audio' | 'video',
     query: string,
     limit = 6
-  ): Promise<CollectedMediaItem[]> {
+  ): Promise<{ items: CollectedMediaItem[]; warnings: string[] }> {
     const typeFilter =
       modality === 'image' ? 'filetype:bitmap' : modality === 'audio' ? 'filetype:audio' : 'filetype:video';
     const gsrsearch = `${query} ${typeFilter}`;
@@ -863,6 +1133,7 @@ async function startServer() {
       gsrlimit: String(Math.min(12, Math.max(2, limit))),
       prop: 'imageinfo',
       iiprop: 'url|mime|size|dimensions|extmetadata',
+      iiextmetadatafilter: 'LicenseShortName|UsageTerms|LicenseUrl|Artist|Attribution|Credit',
       iiurlwidth: '256',
       format: 'json',
       origin: '*',
@@ -889,7 +1160,11 @@ async function startServer() {
               duration?: number;
               extmetadata?: {
                 LicenseShortName?: { value?: string };
+                UsageTerms?: { value?: string };
+                LicenseUrl?: { value?: string };
                 Artist?: { value?: string };
+                Attribution?: { value?: string };
+                Credit?: { value?: string };
               };
             }>;
           }
@@ -902,46 +1177,90 @@ async function startServer() {
     }
 
     const pages = Object.values(data.query?.pages ?? {});
-    const fetchedAt = new Date().toISOString();
+    const retrievedAt = new Date().toISOString();
     const label = normalizeMediaLabel(query);
     const items: CollectedMediaItem[] = [];
+    const warnings: string[] = [];
+
     for (const p of pages) {
       const info = p.imageinfo?.[0];
       if (!info?.url || !isSafeHttpUrl(info.url)) continue;
-      const mime = String(info.mime || '');
-      if (modality === 'image' && !mime.startsWith('image/')) continue;
-      if (modality === 'audio' && !mime.startsWith('audio/')) continue;
-      if (modality === 'video' && !mime.startsWith('video/')) continue;
-      const rawTitle = String(p.title || 'Media item').replace(/^File:/i, '').replace(/\.[a-z0-9]+$/i, '').slice(0, 100);
-      const license = stripHtml(String(info.extmetadata?.LicenseShortName?.value || 'CC / Open Wikimedia')).slice(0, 48);
-      const author = stripHtml(String(info.extmetadata?.Artist?.value || '')).slice(0, 60) || undefined;
+
+      const mimeCheck = normalizeMimeType(info.mime, modality, info.url);
+      if (!mimeCheck.mimeType || !mimeCheck.mimeType.startsWith(`${modality}/`)) continue;
+
+      const cleanTitle = cleanPlainText(
+        String(p.title || 'Media item').replace(/^File:/i, '').replace(/\.[a-z0-9]+$/i, ''),
+        120
+      );
+      const wmMeta = cleanWikimediaMetadata(info.extmetadata ?? {});
+      const sourceUrl = info.descriptionurl && isSafeHttpUrl(info.descriptionurl) ? info.descriptionurl : undefined;
+      const width = typeof info.width === 'number' && info.width > 0 ? info.width : null;
+      const height = typeof info.height === 'number' && info.height > 0 ? info.height : null;
+      const durationSec =
+        typeof info.duration === 'number' && info.duration > 0
+          ? Math.round(info.duration * 10) / 10
+          : null;
+      const sizeBytes = typeof info.size === 'number' && info.size > 0 ? info.size : null;
+
+      const validation = validateMediaMetadata({
+        modality,
+        url: info.url,
+        sourceUrl: sourceUrl ?? null,
+        mimeType: mimeCheck.mimeType,
+        license: wmMeta.license,
+        author: wmMeta.author,
+        sizeBytes,
+        width: width ?? undefined,
+        height: height ?? undefined,
+        durationSec,
+        retrievedAt,
+      });
+      if (!validation.valid) {
+        warnings.push(`Skipped Wikimedia item "${cleanTitle}": ${validation.errors.join('; ')}`);
+        continue;
+      }
+
       items.push({
         id: `wm_${modality}_${p.pageid ?? items.length}_${Date.now()}`,
         modality,
         source: 'wikimedia-commons',
-        title: rawTitle,
+        title: cleanTitle || 'Wikimedia media item',
         url: info.url,
-        thumbnailUrl: info.thumburl && isSafeHttpUrl(info.thumburl) ? info.thumburl : modality === 'image' ? info.url : undefined,
-        pageUrl: info.descriptionurl && isSafeHttpUrl(info.descriptionurl) ? info.descriptionurl : undefined,
-        mimeType: mime,
-        license,
-        author,
-        width: typeof info.width === 'number' ? info.width : undefined,
-        height: typeof info.height === 'number' ? info.height : undefined,
-        durationSec: typeof info.duration === 'number' ? Math.round(info.duration * 10) / 10 : undefined,
-        sizeBytes: typeof info.size === 'number' ? info.size : undefined,
+        thumbnailUrl:
+          info.thumburl && isSafeHttpUrl(info.thumburl)
+            ? info.thumburl
+            : modality === 'image'
+              ? info.url
+              : undefined,
+        pageUrl: sourceUrl,
+        sourceUrl,
+        mimeType: mimeCheck.mimeType,
+        license: wmMeta.license,
+        licenseUrl: wmMeta.licenseUrl,
+        author: wmMeta.author,
+        attribution: wmMeta.attribution,
+        width,
+        height,
+        durationSec,
+        sizeBytes,
         label,
-        fetchedAt,
+        fetchedAt: retrievedAt,
+        retrievedAt,
+        downloadStatus: 'metadata-fetched',
+        metadataStatus: validation.metadataStatus,
+        fieldStates: validation.fieldStates,
+        metadataWarnings: validation.warnings,
       });
     }
-    return items.slice(0, limit);
+    return { items: items.slice(0, limit), warnings };
   }
 
   async function fetchOpenverseMedia(
     modality: 'image' | 'audio',
     query: string,
     limit = 6
-  ): Promise<CollectedMediaItem[]> {
+  ): Promise<{ items: CollectedMediaItem[]; warnings: string[] }> {
     const endpoint = modality === 'image' ? 'images' : 'audio';
     const params = new URLSearchParams({
       q: query,
@@ -960,55 +1279,102 @@ async function startServer() {
         creator?: string;
         license?: string;
         license_version?: string;
+        license_url?: string;
         width?: number;
         height?: number;
         duration?: number;
         filetype?: string;
+        filesize?: number;
       }>;
     };
-    const fetchedAt = new Date().toISOString();
+    const retrievedAt = new Date().toISOString();
     const label = normalizeMediaLabel(query);
     const items: CollectedMediaItem[] = [];
+    const warnings: string[] = [];
+
     for (const r of data.results ?? []) {
       if (!r.url || !isSafeHttpUrl(r.url)) continue;
-      const thumb = r.thumbnail && isSafeHttpUrl(r.thumbnail) ? r.thumbnail : modality === 'image' ? r.url : undefined;
-      const mime =
-        modality === 'image'
-          ? r.filetype
-            ? `image/${r.filetype}`
-            : 'image/jpeg'
-          : r.filetype
-            ? `audio/${r.filetype}`
-            : 'audio/mpeg';
-      const lic = r.license
+      const thumb =
+        r.thumbnail && isSafeHttpUrl(r.thumbnail) ? r.thumbnail : modality === 'image' ? r.url : undefined;
+      const mimeResult = normalizeMimeType(r.filetype, modality, r.url);
+      if (mimeResult.state === 'invalid') {
+        warnings.push(`Skipped Openverse item "${cleanPlainText(r.title, 60)}": ${mimeResult.note}`);
+        continue;
+      }
+
+      const rawLic = r.license
         ? `CC ${r.license.toUpperCase()}${r.license_version ? ` ${r.license_version}` : ''}`
-        : 'Creative Commons';
+        : null;
+      const licClassified = classifyLicenseValue(rawLic);
+      const licenseUrl = r.license_url && isSafeHttpUrl(r.license_url) ? r.license_url : null;
+      const sourceUrl =
+        r.foreign_landing_url && isSafeHttpUrl(r.foreign_landing_url) ? r.foreign_landing_url : undefined;
+      const author = r.creator ? cleanPlainText(r.creator, 80) || null : null;
+      const title = cleanPlainText(r.title, 120) || `${modality} sample`;
+      const width = typeof r.width === 'number' && r.width > 0 ? r.width : null;
+      const height = typeof r.height === 'number' && r.height > 0 ? r.height : null;
+      const durationSec =
+        typeof r.duration === 'number' && r.duration > 0
+          ? Math.round(r.duration / 100) / 10
+          : null;
+      const sizeBytes =
+        typeof r.filesize === 'number' && r.filesize > 0 ? Math.round(r.filesize) : null;
+      const attribution =
+        author && licClassified.license ? `${author} · ${licClassified.license}` : null;
+
+      const validation = validateMediaMetadata({
+        modality,
+        url: r.url,
+        sourceUrl: sourceUrl ?? null,
+        mimeType: mimeResult.mimeType,
+        license: licClassified.license,
+        author,
+        sizeBytes,
+        width: width ?? undefined,
+        height: height ?? undefined,
+        durationSec,
+        retrievedAt,
+      });
+      if (!validation.valid) {
+        warnings.push(`Skipped Openverse item "${title}": ${validation.errors.join('; ')}`);
+        continue;
+      }
+
       items.push({
         id: `ov_${modality}_${r.id || items.length}`,
         modality,
         source: 'openverse',
-        title: String(r.title || `${modality} sample`).slice(0, 100),
+        title,
         url: r.url,
         thumbnailUrl: thumb,
-        pageUrl: r.foreign_landing_url && isSafeHttpUrl(r.foreign_landing_url) ? r.foreign_landing_url : undefined,
-        mimeType: mime,
-        license: lic,
-        author: r.creator ? String(r.creator).slice(0, 60) : undefined,
-        width: typeof r.width === 'number' ? r.width : undefined,
-        height: typeof r.height === 'number' ? r.height : undefined,
-        durationSec: typeof r.duration === 'number' ? Math.round(r.duration / 100) / 10 : undefined,
+        pageUrl: sourceUrl,
+        sourceUrl,
+        mimeType: mimeResult.mimeType,
+        license: licClassified.license,
+        licenseUrl,
+        author,
+        attribution,
+        width,
+        height,
+        durationSec,
+        sizeBytes,
         label,
-        fetchedAt,
+        fetchedAt: retrievedAt,
+        retrievedAt,
+        downloadStatus: 'metadata-fetched',
+        metadataStatus: validation.metadataStatus,
+        fieldStates: validation.fieldStates,
+        metadataWarnings: validation.warnings,
       });
     }
-    return items.slice(0, limit);
+    return { items: items.slice(0, limit), warnings };
   }
 
   async function fetchInternetArchiveMedia(
     modality: 'image' | 'audio' | 'video',
     query: string,
     limit = 4
-  ): Promise<CollectedMediaItem[]> {
+  ): Promise<{ items: CollectedMediaItem[]; warnings: string[] }> {
     const mediaType = modality === 'audio' ? 'audio' : modality === 'image' ? 'image' : 'movies';
     const q = `(${query}) AND mediatype:(${mediaType})`;
     const params = new URLSearchParams({
@@ -1021,7 +1387,7 @@ async function startServer() {
     params.append('fl[]', 'creator');
     params.append('fl[]', 'licenseurl');
     const url = `https://archive.org/advancedsearch.php?${params.toString()}`;
-    const res = await fetchWithTimeout(url, 7000);
+    const res = await fetchWithTimeout(url, 8000);
     if (!res.ok) throw new Error(`Internet Archive HTTP ${res.status}`);
     const data = (await res.json()) as {
       response?: {
@@ -1033,37 +1399,135 @@ async function startServer() {
         }>;
       };
     };
-    const fetchedAt = new Date().toISOString();
+
+    const docs = (data.response?.docs ?? []).slice(0, Math.min(6, Math.max(1, limit)));
+    const retrievedAt = new Date().toISOString();
     const label = normalizeMediaLabel(query);
     const items: CollectedMediaItem[] = [];
-    for (const d of data.response?.docs ?? []) {
-      const id = String(d.identifier || '').trim();
-      if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) continue;
-      const pageUrl = `https://archive.org/details/${encodeURIComponent(id)}`;
-      const downloadUrl =
-        modality === 'image'
-          ? `https://archive.org/services/img/${encodeURIComponent(id)}`
-          : `https://archive.org/download/${encodeURIComponent(id)}`;
-      const creatorRaw = Array.isArray(d.creator) ? d.creator[0] : d.creator;
-      items.push({
-        id: `ia_${modality}_${id}`,
-        modality,
-        source: 'internet-archive',
-        title: String(d.title || id).slice(0, 100),
-        url: downloadUrl,
-        thumbnailUrl: modality === 'image' ? downloadUrl : undefined,
-        pageUrl,
-        mimeType: modality === 'audio' ? 'audio/mpeg' : modality === 'image' ? 'image/jpeg' : 'video/mp4',
-        license: d.licenseurl ? 'Open / Creative Commons' : 'Public Archive (Verify license)',
-        author: creatorRaw ? String(creatorRaw).slice(0, 60) : undefined,
-        label,
-        fetchedAt,
-      });
-    }
-    return items.slice(0, limit);
+    const warnings: string[] = [];
+
+    // Resolve REAL file metadata from https://archive.org/metadata/{id} — NEVER guess URLs or MIME types!
+    await Promise.allSettled(
+      docs.map(async (d) => {
+        const id = String(d.identifier || '').trim();
+        if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) return;
+        const pageUrl = `https://archive.org/details/${encodeURIComponent(id)}`;
+        try {
+          const metaRes = await fetchWithTimeout(
+            `https://archive.org/metadata/${encodeURIComponent(id)}`,
+            8000,
+            undefined,
+            4 * 1024 * 1024
+          );
+          if (!metaRes.ok) {
+            warnings.push(`Internet Archive metadata lookup failed for "${id}" (HTTP ${metaRes.status}).`);
+            return;
+          }
+          const metaJson = (await metaRes.json()) as {
+            metadata?: {
+              title?: string | string[];
+              creator?: string | string[];
+              licenseurl?: string | string[];
+              rights?: string | string[];
+            };
+            files?: IaFileEntry[];
+          };
+
+          const selectedFile = selectBestIaMediaFile(id, metaJson.files, modality);
+          if (!selectedFile || !isSafeHttpUrl(selectedFile.downloadUrl)) {
+            warnings.push(`Internet Archive item "${id}" has no verified ${modality} file in metadata.`);
+            return;
+          }
+
+          const pickFirstStr = (v: string | string[] | undefined): string | null =>
+            typeof v === 'string' && v.trim()
+              ? v.trim()
+              : Array.isArray(v) && typeof v[0] === 'string' && v[0].trim()
+                ? v[0].trim()
+                : null;
+
+          const rawTitle = pickFirstStr(metaJson.metadata?.title) || d.title || id;
+          const title = cleanPlainText(rawTitle, 120) || id;
+          const rawCreator = pickFirstStr(metaJson.metadata?.creator) || (Array.isArray(d.creator) ? d.creator[0] : d.creator);
+          const author = rawCreator ? cleanPlainText(rawCreator, 80) || null : null;
+
+          const rawLicenseUrl = pickFirstStr(metaJson.metadata?.licenseurl) || (typeof d.licenseurl === 'string' ? d.licenseurl.trim() : null);
+          const licenseUrl = rawLicenseUrl && isSafeHttpUrl(rawLicenseUrl) ? rawLicenseUrl : null;
+          const rawRights = pickFirstStr(metaJson.metadata?.rights);
+          // Derive honest license label ONLY from actual rights field or CC license URL path — never invent!
+          let rawLicense: string | null = rawRights;
+          if (!rawLicense && licenseUrl) {
+            if (/creativecommons\.org\/publicdomain\/zero/i.test(licenseUrl)) rawLicense = 'CC0';
+            else if (/creativecommons\.org\/publicdomain\/mark/i.test(licenseUrl)) rawLicense = 'Public Domain Mark';
+            else {
+              const ccMatch = licenseUrl.match(/creativecommons\.org\/licenses\/([a-z-]+)\/([0-9.]+)/i);
+              rawLicense = ccMatch ? `CC ${ccMatch[1].toUpperCase()} ${ccMatch[2]}` : null;
+            }
+          }
+          const licClassified = classifyLicenseValue(rawLicense);
+          const attribution =
+            author && licClassified.license ? `${author} · ${licClassified.license}` : null;
+
+          const validation = validateMediaMetadata({
+            modality,
+            url: selectedFile.downloadUrl,
+            sourceUrl: pageUrl,
+            mimeType: selectedFile.mimeType,
+            license: licClassified.license,
+            author,
+            sizeBytes: selectedFile.sizeBytes,
+            width: selectedFile.width ?? undefined,
+            height: selectedFile.height ?? undefined,
+            durationSec: selectedFile.durationSec,
+            retrievedAt,
+          });
+          if (!validation.valid) {
+            warnings.push(`Skipped Internet Archive item "${id}": ${validation.errors.join('; ')}`);
+            return;
+          }
+
+          items.push({
+            id: `ia_${modality}_${id}`,
+            modality,
+            source: 'internet-archive',
+            title,
+            url: selectedFile.downloadUrl,
+            thumbnailUrl:
+              modality === 'image'
+                ? `https://archive.org/services/img/${encodeURIComponent(id)}`
+                : undefined,
+            pageUrl,
+            sourceUrl: pageUrl,
+            mimeType: selectedFile.mimeType,
+            license: licClassified.license,
+            licenseUrl,
+            author,
+            attribution,
+            width: selectedFile.width,
+            height: selectedFile.height,
+            durationSec: selectedFile.durationSec,
+            sizeBytes: selectedFile.sizeBytes,
+            label,
+            fetchedAt: retrievedAt,
+            retrievedAt,
+            downloadStatus: 'metadata-fetched',
+            metadataStatus: validation.metadataStatus,
+            fieldStates: validation.fieldStates,
+            metadataWarnings: validation.warnings,
+          });
+        } catch (err) {
+          warnings.push(
+            `Internet Archive metadata lookup failed for "${id}": ${err instanceof Error ? err.message : 'timeout'}`
+          );
+        }
+      })
+    );
+
+    return { items: items.slice(0, limit), warnings };
   }
 
   // Real public CC-licensed internet media collector (image / audio / video)
+  // Returns validated metadata & verified file URLs — NEVER treats search results as downloaded training bytes.
   app.post('/api/media/collect', async (req, res) => {
     const rl = mediaCollectLimiter.check(getClientKey(req));
     if (!rl.allowed) {
@@ -1115,11 +1579,12 @@ async function startServer() {
       const candidates = buildQueryCandidates(rawQuery, fallbackQuery);
       const results: CollectedMediaItem[] = [];
       const seenUrls = new Set<string>();
-      const errors: string[] = [];
+      const warnings: string[] = [];
       let usedQuery = rawQuery;
 
-      const appendUnique = (items: CollectedMediaItem[]) => {
-        for (const it of items) {
+      const appendUnique = (batch: { items: CollectedMediaItem[]; warnings: string[] }) => {
+        warnings.push(...batch.warnings);
+        for (const it of batch.items) {
           if (!seenUrls.has(it.url)) {
             seenUrls.add(it.url);
             results.push(it);
@@ -1132,42 +1597,50 @@ async function startServer() {
         usedQuery = candidateQuery;
         const remaining = () => Math.max(2, limit - results.length);
 
-        // Images & Audio prioritize Openverse CC API (fast, reliable, real Creative Commons licenses)
         if (modality === 'image' || modality === 'audio') {
           const ov = await fetchOpenverseMedia(modality, candidateQuery, remaining()).catch((e) => {
-            errors.push(e instanceof Error ? e.message : 'Openverse failed');
-            return [] as CollectedMediaItem[];
+            warnings.push(e instanceof Error ? e.message : 'Openverse failed');
+            return { items: [] as CollectedMediaItem[], warnings: [] as string[] };
           });
           appendUnique(ov);
         }
 
         if (results.length < limit) {
           const wm = await fetchWikimediaMedia(modality, candidateQuery, remaining()).catch((e) => {
-            errors.push(e instanceof Error ? e.message : 'Wikimedia failed');
-            return [] as CollectedMediaItem[];
+            warnings.push(e instanceof Error ? e.message : 'Wikimedia failed');
+            return { items: [] as CollectedMediaItem[], warnings: [] as string[] };
           });
           appendUnique(wm);
         }
 
         if (results.length < limit) {
           const ia = await fetchInternetArchiveMedia(modality, candidateQuery, remaining()).catch((e) => {
-            errors.push(e instanceof Error ? e.message : 'Internet Archive failed');
-            return [] as CollectedMediaItem[];
+            warnings.push(e instanceof Error ? e.message : 'Internet Archive failed');
+            return { items: [] as CollectedMediaItem[], warnings: [] as string[] };
           });
           appendUnique(ia);
         }
       }
 
-      if (results.length === 0 && errors.length > 0) {
-        res.status(502).json({ error: errors[0], modality, items: [], warnings: errors });
+      if (results.length === 0 && warnings.length > 0) {
+        res.status(502).json({
+          error: warnings[0],
+          modality,
+          items: [],
+          warnings: Array.from(new Set(warnings)).slice(0, 8),
+        });
         return;
       }
 
+      const finalItems = results.slice(0, limit);
+      const partialMetadataCount = finalItems.filter((it) => it.metadataStatus === 'partial').length;
       res.json({
         modality,
         query: usedQuery,
-        items: results.slice(0, limit),
-        warnings: errors.slice(0, 3),
+        items: finalItems,
+        warnings: Array.from(new Set(warnings)).slice(0, 8),
+        partialMetadataCount,
+        downloadStatus: 'metadata-fetched',
       });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Media collection failed.' });
@@ -1254,6 +1727,12 @@ async function startServer() {
         ws: { server: httpServer },
       },
       appType: 'spa',
+    });
+    // Prevent vite-plugin-pwa dev entry script from calling import.meta.hot.send() when HMR is disabled.
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send('export default function registerDevSW() {}\n');
     });
     app.use(vite.middlewares);
   }

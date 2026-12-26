@@ -35,6 +35,10 @@ import { MultimodalStudioView } from './MultimodalStudioView';
 import type { ModelBackupRecord } from '../lib/mirrorBackup';
 import type { PersistedMultimodalArtifacts, PersistedMultimodalItem } from '../lib/storageDb';
 import type { CollectedMediaPack } from '../lib/parallelAgentWorkflow';
+import type { PhasedTrainingPlan } from '../lib/phasedTrainingEngine';
+import type { UnifiedCreationRun } from '../lib/unifiedCreationEngine';
+import type { GpuHealthState } from '../lib/workspaceStatus';
+import { UnifiedCreatePanel } from './UnifiedCreatePanel';
 
 interface CreateAIViewProps {
   accounts: StorageAccount[];
@@ -62,11 +66,25 @@ interface CreateAIViewProps {
   onBackupModelBeforeUpgrade?: (model: SavedModel) => Promise<ModelBackupRecord>;
   sharedWorkerUrl?: string;
   sharedWorkerToken?: string;
+  gpuHealth?: GpuHealthState;
+  onOpenGpuSettings?: () => void;
   onChangeSharedWorkerUrl?: (url: string) => void;
   onChangeSharedWorkerToken?: (token: string) => void;
   persistedMultimodalArtifacts?: PersistedMultimodalArtifacts;
   onSaveMultimodalArtifact?: (modality: keyof PersistedMultimodalArtifacts, item: PersistedMultimodalItem) => void;
   collectedMediaPack?: CollectedMediaPack | null;
+  unifiedRuns?: UnifiedCreationRun[];
+  phasedPlans?: PhasedTrainingPlan[];
+  onSaveUnifiedRun?: (run: UnifiedCreationRun) => void;
+  onAddPhasedPlan?: (plan: PhasedTrainingPlan) => void;
+  onMergeFacts?: (incoming: VerifiedFact[], label: string) => void;
+  onUpdateMediaPack?: (pack: CollectedMediaPack) => void;
+  onSaveTextModel?: (model: SavedModel) => void;
+  onOpenPhasedEngine?: () => void;
+  onOpenImprovement?: () => void;
+  onOpenLibrary?: () => void;
+  onOpenAdvancedMode?: () => void;
+  forceAdvancedBuilder?: boolean;
 }
 
 export function CreateAIView({
@@ -92,17 +110,37 @@ export function CreateAIView({
   onBackupModelBeforeUpgrade,
   sharedWorkerUrl,
   sharedWorkerToken,
+  gpuHealth,
+  onOpenGpuSettings,
   onChangeSharedWorkerUrl,
   onChangeSharedWorkerToken,
   persistedMultimodalArtifacts,
   onSaveMultimodalArtifact,
   collectedMediaPack,
+  unifiedRuns = [],
+  phasedPlans = [],
+  onSaveUnifiedRun,
+  onAddPhasedPlan,
+  onMergeFacts,
+  onUpdateMediaPack,
+  onSaveTextModel,
+  onOpenPhasedEngine,
+  onOpenImprovement,
+  onOpenLibrary,
+  onOpenAdvancedMode,
+  forceAdvancedBuilder = false,
 }: CreateAIViewProps) {
   const [mode, setMode] = useState<'action' | 'text' | 'multimodal'>(initialMode);
+  const [showAdvancedMode, setShowAdvancedMode] = useState<boolean>(
+    forceAdvancedBuilder || Boolean(initialImproveModelId) || initialMode === 'action' || initialMode === 'multimodal'
+  );
 
   useEffect(() => {
     setMode(initialMode);
-  }, [initialMode, initialImproveModelId]);
+    if (forceAdvancedBuilder || initialImproveModelId || initialMode === 'action' || initialMode === 'multimodal') {
+      setShowAdvancedMode(true);
+    }
+  }, [initialMode, initialImproveModelId, forceAdvancedBuilder]);
 
   // Action AI studio state
   const [agentName, setAgentName] = useState('My Action Assistant');
@@ -212,16 +250,56 @@ export function CreateAIView({
     }, 30);
   };
 
+  if (!forceAdvancedBuilder && !showAdvancedMode && onSaveUnifiedRun && onAddPhasedPlan && onMergeFacts && onUpdateMediaPack && onSaveTextModel) {
+    return (
+      <div className="max-w-5xl mx-auto">
+        <UnifiedCreatePanel
+          accounts={accounts}
+          facts={facts}
+          unifiedRuns={unifiedRuns}
+          phasedPlans={phasedPlans}
+          sharedWorkerUrl={sharedWorkerUrl || 'http://localhost:8787'}
+          sharedWorkerToken={sharedWorkerToken || ''}
+          gpuHealth={gpuHealth}
+          onOpenGpuSettings={onOpenGpuSettings}
+          onSaveUnifiedRun={onSaveUnifiedRun}
+          onAddPhasedPlan={onAddPhasedPlan}
+          onMergeFacts={onMergeFacts}
+          onUpdateMediaPack={onUpdateMediaPack}
+          onSaveTextModel={onSaveTextModel}
+          onOpenPhasedEngine={onOpenPhasedEngine || (() => setShowAdvancedMode(true))}
+          onOpenImprovement={onOpenImprovement || (() => setShowAdvancedMode(true))}
+          onOpenLibrary={onOpenLibrary}
+          onOpenRunModel={(id) => onGoToRun(id, 'text')}
+          onOpenAdvancedMode={() => {
+            if (onOpenAdvancedMode) onOpenAdvancedMode();
+            else setShowAdvancedMode(true);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
-      <div className="text-center space-y-2 py-1">
-        <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900">
-          Build, Train, Test &amp; Improve Your Own AI
-        </h1>
-        <p className="text-sm sm:text-base text-slate-600 max-w-2xl mx-auto">
-          Watch your AI collect real internet data, measure honest held-out accuracy, find weak
-          spots, and improve round by round — or run a one-command GPU worker without Colab notebooks.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-1">
+        <div className="space-y-1">
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+            Advanced AI Builder
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-600">
+            Full expert controls for Text GPU training, Multimodal Lab, and Action AI assistants.
+          </p>
+        </div>
+        {onSaveUnifiedRun && !forceAdvancedBuilder && (
+          <button
+            type="button"
+            onClick={() => setShowAdvancedMode(false)}
+            className="self-start sm:self-auto rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            ← Simple One-Click Mode
+          </button>
+        )}
       </div>
 
       {/* Big Simple 3-Choice Modality Selector */}

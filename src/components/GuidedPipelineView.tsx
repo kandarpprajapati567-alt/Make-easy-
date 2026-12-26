@@ -28,7 +28,19 @@ interface GuidedPipelineViewProps {
   modelBackups: ModelBackupRecord[];
   driveConnectedCount: number;
   hasWorkerUrl: boolean;
-  onNavigate: (section: NavSection, options?: { trainSub?: 'create' | 'run' | 'advanced'; createMode?: 'action' | 'text' | 'multimodal'; improveId?: string | null; selectedId?: string; selectedKind?: 'action' | 'text' }) => void;
+  onNavigate: (
+    section: NavSection,
+    options?: {
+      createSub?: 'simple' | 'builder' | 'studio' | 'phased' | 'manual' | 'improvement' | 'guide';
+      modelsSub?: 'status' | 'run' | 'registry' | 'improvement';
+      dataSub?: 'collect' | 'agents';
+      resourcesSub?: 'gpu' | 'storage' | 'security';
+      createMode?: 'action' | 'text' | 'multimodal';
+      improveId?: string | null;
+      selectedId?: string;
+      selectedKind?: 'action' | 'text';
+    }
+  ) => void;
   onBackupModelBeforeUpgrade?: (model: SavedModel) => Promise<ModelBackupRecord>;
 }
 
@@ -202,7 +214,7 @@ export function GuidedPipelineView({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => onNavigate('studio')}
+                  onClick={() => onNavigate('create', { createSub: 'studio' })}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
                 >
                   Open Model Studio (Architecture &amp; BPE)
@@ -253,14 +265,14 @@ export function GuidedPipelineView({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => onNavigate('agents')}
+                  onClick={() => onNavigate('data', { dataSub: 'agents' })}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
                 >
                   <Bot className="h-3.5 w-3.5" /> Run Parallel Media Agents
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('data')}
+                  onClick={() => onNavigate('data', { dataSub: 'collect' })}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
                 >
                   <Database className="h-3.5 w-3.5" /> Open Data Engine
@@ -289,8 +301,8 @@ export function GuidedPipelineView({
                 <button
                   type="button"
                   onClick={() =>
-                    onNavigate('train', {
-                      trainSub: 'create',
+                    onNavigate('create', {
+                      createSub: 'builder',
                       createMode: targetType,
                     })
                   }
@@ -298,6 +310,13 @@ export function GuidedPipelineView({
                 >
                   <Cpu className="h-3.5 w-3.5" />
                   Launch {targetType === 'multimodal' ? 'Multimodal Lab' : targetType === 'action' ? 'Action Builder' : 'Text & Colab GPU Trainer'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('create', { createSub: 'phased' })}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <Layers className="h-3.5 w-3.5" /> Open Phased Engine
                 </button>
                 <button
                   type="button"
@@ -334,7 +353,7 @@ export function GuidedPipelineView({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => onNavigate('registry')}
+                  onClick={() => onNavigate('models', { modelsSub: 'registry' })}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
                 >
                   <ClipboardList className="h-3.5 w-3.5" /> Open Registry &amp; Eval Scorecard
@@ -363,8 +382,8 @@ export function GuidedPipelineView({
                 <button
                   type="button"
                   onClick={() =>
-                    onNavigate('train', {
-                      trainSub: 'run',
+                    onNavigate('models', {
+                      modelsSub: 'run',
                       selectedId: activeTextModel?.id || actionModels[0]?.id,
                       selectedKind: activeTextModel ? 'text' : 'action',
                     })
@@ -375,7 +394,7 @@ export function GuidedPipelineView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('storage')}
+                  onClick={() => onNavigate('resources', { resourcesSub: 'storage' })}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
                 >
                   <Cloud className="h-3.5 w-3.5" /> Manage Cloud Storage
@@ -425,8 +444,8 @@ export function GuidedPipelineView({
                   <button
                     type="button"
                     onClick={() =>
-                      onNavigate('train', {
-                        trainSub: 'create',
+                      onNavigate('create', {
+                        createSub: 'builder',
                         createMode: 'text',
                         improveId: activeTextModel.id,
                       })
@@ -438,7 +457,7 @@ export function GuidedPipelineView({
                 )}
                 <button
                   type="button"
-                  onClick={() => onNavigate('agents')}
+                  onClick={() => onNavigate('data', { dataSub: 'agents' })}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
                 >
                   <Bot className="h-3.5 w-3.5" /> Run Parallel Upgrade Agents

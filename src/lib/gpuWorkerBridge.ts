@@ -295,16 +295,47 @@ function buildAuthHeaders(token?: string, extra: Record<string, string> = {}): R
 
 export async function checkGpuWorkerHealth(rawUrl: string, token?: string): Promise<GpuWorkerStatus> {
   if (!isSafeWorkerUrl(rawUrl)) {
-    throw new Error('Use http://localhost:8787 (local GPU) or an https:// tunnel URL.');
+    throw new Error('Use http://localhost:8787 (local GPU) or an https://...trycloudflare.com link.');
   }
-  const res = await fetch(`${normalizeUrl(rawUrl)}/health`, {
-    method: 'GET',
-    headers: buildAuthHeaders(token, { Accept: 'application/json' }),
-  });
+  const cleanUrl = normalizeUrl(rawUrl);
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 12000);
+  let res: Response;
+  try {
+    res = await fetch(`${cleanUrl}/health`, {
+      method: 'GET',
+      headers: buildAuthHeaders(token, { Accept: 'application/json' }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        'Colab GPU timed out (12s). Keep your Colab tab open and wait until it prints "GPU READY!".'
+      );
+    }
+    throw new Error(
+      'Cannot reach Colab URL (notebook stopped, wrong link, or old cell blocked by browser). Copy the NEW Quick Cell, run it in Colab, then tap the green "TAP HERE TO CONNECT GPU" button!'
+    );
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
   if (res.status === 401) {
-    throw new Error('Worker requires a valid Bearer Access Token (printed in your Colab output).');
+    throw new Error(
+      'Token mismatch (phone refreshed the page while Colab was starting). Tap the green "TAP HERE TO CONNECT GPU" button inside Colab, or paste the Token / 1-Click Link directly into the box!'
+    );
   }
-  if (!res.ok) throw new Error(`Worker responded HTTP ${res.status}`);
+  if (res.status === 502 || res.status === 503 || res.status === 530) {
+    throw new Error(
+      `Colab tunnel is open, but the GPU server isn't responding yet (HTTP ${res.status}). Re-run the Colab cell until it prints "GPU READY!".`
+    );
+  }
+  if (!res.ok) throw new Error(`Worker responded HTTP ${res.status}.`);
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Colab link returned a web page instead of the GPU server. Make sure you pasted the live trycloudflare.com URL from a running cell.'
+    );
+  }
   const data = (await res.json()) as Partial<GpuWorkerStatus>;
   return {
     online: true,
@@ -395,11 +426,30 @@ export async function submitGpuTrainingJob(
     headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  const data = (await res.json().catch(() => ({}))) as { jobId?: string; detail?: string; error?: string };
+  const data = (await res.json().catch(() => ({}))) as { jobId?: string; detail?: unknown; error?: unknown };
   if (!res.ok || !data.jobId) {
-    throw new Error(data.error || data.detail || `Training worker failed (HTTP ${res.status})`);
+    throw new Error(formatWorkerErrorDetail(data.error ?? data.detail, `Training worker failed (HTTP ${res.status})`));
   }
   return { jobId: data.jobId };
+}
+
+function formatWorkerErrorDetail(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const obj = item as { loc?: unknown[]; msg?: string };
+          const field = Array.isArray(obj.loc) ? obj.loc.slice(1).join('.') : '';
+          return field ? `${field}: ${obj.msg || 'invalid'}` : obj.msg || '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('; ');
+  }
+  return fallback;
 }
 
 export async function resumeGpuTrainingFromCheckpoint(
@@ -432,11 +482,11 @@ export async function resumeGpuTrainingFromCheckpoint(
   const data = (await res.json().catch(() => ({}))) as {
     jobId?: string;
     resumedFrom?: string;
-    detail?: string;
-    error?: string;
+    detail?: unknown;
+    error?: unknown;
   };
   if (!res.ok || !data.jobId) {
-    throw new Error(data.error || data.detail || `Resume failed (HTTP ${res.status})`);
+    throw new Error(formatWorkerErrorDetail(data.error ?? data.detail, `Resume failed (HTTP ${res.status})`));
   }
   return { jobId: data.jobId, resumedFrom: data.resumedFrom || checkpointFilename };
 }
@@ -541,7 +591,9 @@ export async function pollGpuJobStatus(
   etaSec?: number;
   checkpointSha256?: string;
   checkpointPath?: string;
+  checkpointFilename?: string;
   bestCheckpointPath?: string;
+  phaseNumber?: number;
   tokenizerFingerprint?: string;
   configHash?: string;
   resumedFrom?: string;
@@ -699,18 +751,30 @@ function toNotebookLines(text: string): string[] {
   return lines.map((line, i) => (i < lines.length - 1 ? `${line}\n` : line));
 }
 
-export function generateColabNotebook(): string {
+export function generateColabNotebook(options?: {
+  pairingToken?: string;
+  appOrigin?: string;
+  saveToDrive?: boolean;
+}): string {
   const workerCode = `%%writefile modelfoundry_worker.py\n${generateGpuWorkerScript()}`;
+  const cleanPairToken = options?.pairingToken?.trim() || '';
+  const cleanOrigin = (options?.appOrigin || '').trim().replace(/\/+$/, '');
+  const safeOrigin = /^https?:\/\//i.test(cleanOrigin) ? cleanOrigin : '';
+  const saveToDrive = Boolean(options?.saveToDrive);
 
   const tunnelLauncher = [
-    'import os, re, secrets, subprocess, sys, time, urllib.request',
+    'import html, os, re, secrets, subprocess, sys, threading, time, urllib.request',
+    'from urllib.parse import quote',
     '',
-    '# Generate a strong per-session Bearer token so public tunnel cannot be abused',
-    'API_TOKEN = os.environ.get("MODELFOUNDRY_API_TOKEN") or f"mf_{secrets.token_hex(24)}"',
+    '# Pre-paired per-session Bearer token (keeps tunnel secured — HTTP 401 for unauthorized requests)',
+    cleanPairToken
+      ? `API_TOKEN = os.environ.get("MODELFOUNDRY_API_TOKEN") or ${JSON.stringify(cleanPairToken)}`
+      : 'API_TOKEN = os.environ.get("MODELFOUNDRY_API_TOKEN") or f"mf_{secrets.token_hex(24)}"',
     'os.environ["MODELFOUNDRY_API_TOKEN"] = API_TOKEN',
+    `APP_ORIGIN = ${JSON.stringify(safeOrigin)}`,
     '',
-    '# Optional: Save checkpoints permanently in Google Drive',
-    'SAVE_TO_DRIVE = True',
+    '# Optional: Save checkpoints permanently in Google Drive (off by default for fast phone setup)',
+    `SAVE_TO_DRIVE = ${saveToDrive ? 'True' : 'False'}`,
     'if SAVE_TO_DRIVE:',
     '    try:',
     '        from google.colab import drive',
@@ -719,18 +783,38 @@ export function generateColabNotebook(): string {
     '        print("Checkpoints auto-save to Google Drive: MyDrive/ModelFoundry_Runs")',
     '    except Exception as e:',
     '        print(f"Skipping Google Drive mount ({e}). Saving to ./modelfoundry_runs")',
+    'else:',
+    '    os.environ["MODELFOUNDRY_OUT_DIR"] = "/content/modelfoundry_runs"',
+    '    print("Fast mode: saving checkpoints locally (no Google Drive popup needed).")',
+    '',
+    'def _stream_worker(proc):',
+    '    for line in proc.stdout:',
+    '        if any(k in line for k in ("ERROR", "Error", "Traceback", "Uvicorn running", "SECURITY", "Address already in use")):',
+    '            print("[Worker]", line.rstrip())',
     '',
     'def start_worker():',
-    '    return subprocess.Popen(',
+    '    p = subprocess.Popen(',
     '        [sys.executable, "modelfoundry_worker.py"],',
     '        stdout=subprocess.PIPE,',
     '        stderr=subprocess.STDOUT,',
     '        text=True,',
     '        env=os.environ.copy(),',
     '    )',
+    '    threading.Thread(target=_stream_worker, args=(p,), daemon=True).start()',
+    '    return p',
     '',
     'worker_proc = start_worker()',
-    'time.sleep(2)',
+    'for _ in range(30):',
+    '    try:',
+    '        req = urllib.request.Request("http://127.0.0.1:8787/health", headers={"Authorization": f"Bearer {API_TOKEN}"})',
+    '        urllib.request.urlopen(req, timeout=2).read()',
+    '        print("[OK] Local worker verified on port 8787")',
+    '        break',
+    '    except Exception:',
+    '        if worker_proc.poll() is not None:',
+    '            print("[ERROR] modelfoundry_worker.py exited early — check [Worker] logs above.")',
+    '            break',
+    '        time.sleep(0.5)',
     '',
     'cf_bin = "/tmp/cloudflared"',
     'if not os.path.exists(cf_bin):',
@@ -748,7 +832,7 @@ export function generateColabNotebook(): string {
     '            worker_proc = start_worker()',
     '            time.sleep(2)',
     '        tunnel_proc = subprocess.Popen(',
-    '            [cf_bin, "tunnel", "--url", "http://localhost:8787", "--no-autoupdate"],',
+    '            [cf_bin, "tunnel", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],',
     '            stdout=subprocess.PIPE,',
     '            stderr=subprocess.STDOUT,',
     '            text=True,',
@@ -759,17 +843,26 @@ export function generateColabNotebook(): string {
     '            match = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", line)',
     '            if match and not public_url:',
     '                public_url = match.group(0)',
+    '                magic = f"{APP_ORIGIN}/?gpu={quote(public_url, safe=\'\')}#gpu_token={quote(API_TOKEN, safe=\'\')}" if APP_ORIGIN else ""',
+    '                if magic:',
+    '                    try:',
+    '                        from IPython.display import display, HTML',
+    '                        display(HTML(f"<a href=\'{html.escape(magic, True)}\' target=\'_blank\' style=\'display:inline-block;background:#16a34a;color:#fff;font-weight:700;padding:14px 20px;border-radius:10px;text-decoration:none;font-size:15px\'>TAP HERE TO CONNECT GPU</a>"))',
+    '                    except Exception:',
+    '                        pass',
     '                print("\\n" + "=" * 72)',
-    '                print("MODELFOUNDRY SECURED COLAB GPU WORKER IS LIVE!")',
+    '                print("GPU READY! MODELFOUNDRY COLAB WORKER IS LIVE!")',
     '                print(f"Tunnel URL:   {public_url}")',
     '                print(f"Access Token: {API_TOKEN}")',
-    '                print("Paste BOTH into ModelFoundry -> Training & GPU -> Connect Worker.")',
+    '                if magic:',
+    '                    print("\\nOR 1-CLICK LINK:\\n" + magic)',
     '                print("DO NOT share your Access Token publicly.")',
     '                print("=" * 72 + "\\n")',
     '            if time.time() - last_beat >= 60:',
     '                last_beat = time.time()',
     '                try:',
-    '                    with urllib.request.urlopen("http://localhost:8787/health", timeout=4) as r:',
+    '                    req = urllib.request.Request("http://127.0.0.1:8787/health", headers={"Authorization": f"Bearer {API_TOKEN}"})',
+    '                    with urllib.request.urlopen(req, timeout=4) as r:',
     '                        print(f"[Keep-Alive OK] worker={r.status} url={public_url or \'connecting...\'}")',
     '                except Exception:',
     '                    print("[Keep-Alive] Checking worker health...")',
@@ -798,9 +891,11 @@ export function generateColabNotebook(): string {
             '',
             '1. Select **Runtime → Change runtime type → T4 / L4 / A100 GPU**.',
             '2. Click **Runtime → Run all**.',
-            '3. Copy BOTH the printed **Tunnel URL** and **Access Token** (`mf_...`) into **ModelFoundry → Training & GPU**.',
+            cleanPairToken
+              ? '3. **Zero Token Copy:** Just paste the printed **Tunnel URL** (or tap the **1-Click Link**) in ModelFoundry!'
+              : '3. Copy BOTH the printed **Tunnel URL** and **Access Token** (`mf_...`) into **ModelFoundry → Training & GPU**.',
             '4. Token stays strictly in your browser memory — unauthorized tunnel visitors are rejected with HTTP 401.',
-            '5. Checkpoints auto-save atomically with SHA-256 to Google Drive (`MyDrive/ModelFoundry_Runs`).',
+            '5. Checkpoints save fast locally (Google Drive mount is optional so phones avoid extra popups).',
           ].join('\n')
         ),
       },
@@ -810,7 +905,7 @@ export function generateColabNotebook(): string {
         metadata: {},
         outputs: [],
         source: toNotebookLines(
-          '!pip install -q fastapi uvicorn pydantic torch transformers peft accelerate safetensors'
+          '!pip install -q fastapi uvicorn pydantic torch transformers peft accelerate safetensors diffusers scipy pillow'
         ),
       },
       {
@@ -872,9 +967,12 @@ export async function submitMultimodalGpuJob(
     imageSize?: number;
     numFrames?: number;
     melBands?: number;
+    phaseNumber?: number;
+    resumeCheckpointFilename?: string;
+    datasetHash?: string;
     hfModelId?: string;
   }
-): Promise<{ jobId: string; status: string; modality: string }> {
+): Promise<{ jobId: string; status: string; modality: string; phaseNumber?: number }> {
   const clean = normalizeUrl(baseUrl);
   if (!isSafeWorkerUrl(clean)) throw new Error('Unsafe worker URL. Use localhost HTTP or HTTPS.');
   const res = await fetch(`${clean}/multimodal/train`, {
@@ -886,8 +984,66 @@ export async function submitMultimodalGpuJob(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Multimodal job failed (HTTP ${res.status}): ${body.slice(0, 160)}`);
+    const rawBody = await res.text().catch(() => '');
+    let msg = rawBody.slice(0, 180);
+    try {
+      const parsed = JSON.parse(rawBody) as { detail?: unknown; error?: unknown };
+      msg = formatWorkerErrorDetail(parsed.error ?? parsed.detail, msg);
+    } catch {
+      // keep raw snippet
+    }
+    throw new Error(`Multimodal job failed (HTTP ${res.status}): ${msg}`);
   }
-  return (await res.json()) as { jobId: string; status: string; modality: string };
+  return (await res.json()) as { jobId: string; status: string; modality: string; phaseNumber?: number };
+}
+
+export interface GeneratedMediaResponse {
+  mimeType: string;
+  dataBase64: string;
+  modelId: string;
+  width?: number;
+  height?: number;
+  sampleRate?: number;
+  numFrames?: number;
+}
+
+export async function generateMediaOnWorker(
+  baseUrl: string,
+  token: string,
+  modality: 'image' | 'audio' | 'video',
+  payload: {
+    prompt: string;
+    negativePrompt?: string;
+    steps?: number;
+    guidanceScale?: number;
+    width?: number;
+    height?: number;
+    numFrames?: number;
+    durationSec?: number;
+    modelId?: string;
+    loraFilename?: string;
+  }
+): Promise<GeneratedMediaResponse> {
+  const clean = normalizeUrl(baseUrl);
+  if (!isSafeWorkerUrl(clean)) throw new Error('Unsafe worker URL. Use localhost HTTP or HTTPS.');
+  const res = await fetch(`${clean}/generate/${modality}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const rawBody = await res.text().catch(() => '');
+    let detail = rawBody.slice(0, 220);
+    try {
+      const parsed = JSON.parse(rawBody) as { detail?: unknown; error?: unknown };
+      detail = formatWorkerErrorDetail(parsed.error ?? parsed.detail, detail);
+    } catch {
+      // keep raw text snippet
+    }
+    throw new Error(`${modality} generation failed (HTTP ${res.status})${detail ? `: ${detail}` : ''}`);
+  }
+  return (await res.json()) as GeneratedMediaResponse;
 }

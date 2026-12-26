@@ -1,16 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   ArrowLeft,
-  ArrowRight,
-  Bot,
-  ClipboardList,
-  Cloud,
   Cpu,
   Database,
-  Layers,
   Plus,
-  ShieldCheck,
 } from 'lucide-react';
 import type {
   AllocationStrategy,
@@ -123,19 +116,32 @@ import { RegistryEvalView } from './components/RegistryEvalView';
 import { AgentRagView } from './components/AgentRagView';
 import { SecurityDiagnosticsView } from './components/SecurityDiagnosticsView';
 import { GuidedPipelineView } from './components/GuidedPipelineView';
+import { PhasedTrainingView } from './components/PhasedTrainingView';
+import { ContinuousImprovementView } from './components/ContinuousImprovementView';
+import { recoverInterruptedPlans, type PhasedTrainingPlan } from './lib/phasedTrainingEngine';
+import {
+  restoreModelFromSnapshot,
+  type ImprovementCycleRecord,
+  type PreservedModelSnapshot,
+} from './lib/continuousImprovementEngine';
+import type { UnifiedCreationRun } from './lib/unifiedCreationEngine';
+import { checkGpuWorkerHealth } from './lib/gpuWorkerBridge';
+import { parseMagicGpuConnectFromLocation } from './lib/gpuPairing';
+import {
+  createUncheckedGpuHealth,
+  deriveGpuWorkerBadge,
+  type GpuHealthState,
+} from './lib/workspaceStatus';
+import { MyModelsStatusPanel } from './components/MyModelsStatusPanel';
+import { ResourcesSettingsPanel } from './components/ResourcesSettingsPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
 const TABS: Array<{ id: NavSection; label: string }> = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'pipeline', label: 'Pipeline' },
-  { id: 'studio', label: 'Model Studio' },
-  { id: 'data', label: 'Data' },
-  { id: 'train', label: 'Train & Run' },
-  { id: 'registry', label: 'Registry & Eval' },
-  { id: 'agents', label: 'Agents & RAG' },
-  { id: 'storage', label: 'Cloud Storage' },
-  { id: 'security', label: 'Security' },
+  { id: 'create', label: 'Create AI' },
+  { id: 'models', label: 'My Models' },
+  { id: 'data', label: 'Data & Agents' },
+  { id: 'resources', label: 'Resources & Settings' },
 ];
 
 interface DriveSlotRuntime {
@@ -193,8 +199,13 @@ const DEFAULT_ARCH_CONFIG: ModelArchitectureConfig = {
 };
 
 export default function App() {
-  const [active, setActive] = useState<NavSection>('overview');
-  const [trainSubView, setTrainSubView] = useState<'create' | 'run' | 'advanced'>('create');
+  const [active, setActive] = useState<NavSection>('create');
+  const [createSubView, setCreateSubView] = useState<
+    'simple' | 'builder' | 'studio' | 'phased' | 'manual' | 'improvement' | 'guide'
+  >('simple');
+  const [modelsSubView, setModelsSubView] = useState<'status' | 'run' | 'registry' | 'improvement'>('status');
+  const [dataSubView, setDataSubView] = useState<'collect' | 'agents'>('collect');
+  const [resourcesSubView, setResourcesSubView] = useState<'gpu' | 'storage' | 'security'>('gpu');
   const [hydrated, setHydrated] = useState(false);
 
   const [accounts, setAccounts] = useState<StorageAccount[]>(INITIAL_STORAGE_ACCOUNTS);
@@ -227,6 +238,10 @@ export default function App() {
   const [agentPlans, setAgentPlans] = useState<AgentPlan[]>([]);
   const [multimodalArtifacts, setMultimodalArtifacts] = useState<PersistedMultimodalArtifacts>(EMPTY_MULTIMODAL_ARTIFACTS);
   const [bpeTokenizerArtifact, setBpeTokenizerArtifact] = useState<string | null>(null);
+  const [phasedPlans, setPhasedPlans] = useState<PhasedTrainingPlan[]>([]);
+  const [improvementHistory, setImprovementHistory] = useState<ImprovementCycleRecord[]>([]);
+  const [modelSnapshots, setModelSnapshots] = useState<PreservedModelSnapshot[]>([]);
+  const [unifiedCreationRuns, setUnifiedCreationRuns] = useState<UnifiedCreationRun[]>([]);
   const [collectedMediaPack, setCollectedMediaPack] = useState<CollectedMediaPack | null>(null);
 
   // Shared Colab GPU connection lifted across Text GPU, Multimodal Lab & Parallel Agents
@@ -238,13 +253,101 @@ export default function App() {
     }
   });
   const [sharedWorkerToken, setSharedWorkerToken] = useState<string>(''); // RAM only
+  const [gpuHealth, setGpuHealth] = useState<GpuHealthState>(() =>
+    createUncheckedGpuHealth(sharedWorkerUrl)
+  );
   useEffect(() => {
     try {
       localStorage.setItem('mf_gpu_worker_url_v1', sharedWorkerUrl);
     } catch {
       // ignore storage errors
     }
+    // Changing URL invalidates previous verification so we never fake "Connected"
+    setGpuHealth((prev) =>
+      prev.workerUrl === sharedWorkerUrl ? prev : createUncheckedGpuHealth(sharedWorkerUrl)
+    );
   }, [sharedWorkerUrl]);
+
+  const handleTestGpuWorker = async (override?: {
+    url?: string;
+    token?: string;
+  }): Promise<GpuHealthState> => {
+    const cleanUrl = (override?.url ?? sharedWorkerUrl).trim();
+    const tokenToUse = override?.token ?? sharedWorkerToken;
+    const checking: GpuHealthState = {
+      status: 'checking',
+      workerUrl: cleanUrl,
+      lastCheckedAt: new Date().toISOString(),
+      lastSuccessfulHealthCheckAt: null,
+      info: null,
+      error: null,
+    };
+    setGpuHealth(checking);
+    try {
+      const info = await checkGpuWorkerHealth(cleanUrl, tokenToUse);
+      const checkedAt = new Date().toISOString();
+      if (info.online) {
+        const next: GpuHealthState = {
+          status: 'connected',
+          workerUrl: cleanUrl,
+          lastCheckedAt: checkedAt,
+          lastSuccessfulHealthCheckAt: checkedAt,
+          info,
+          error: null,
+        };
+        setGpuHealth(next);
+        return next;
+      }
+      const offline: GpuHealthState = {
+        status: 'offline',
+        workerUrl: cleanUrl,
+        lastCheckedAt: checkedAt,
+        lastSuccessfulHealthCheckAt: null,
+        info,
+        error: info.lastError || 'Worker reported offline.',
+      };
+      setGpuHealth(offline);
+      return offline;
+    } catch (err) {
+      const offline: GpuHealthState = {
+        status: 'offline',
+        workerUrl: cleanUrl,
+        lastCheckedAt: new Date().toISOString(),
+        lastSuccessfulHealthCheckAt: null,
+        info: null,
+        error: err instanceof Error ? err.message : 'Unable to reach GPU worker.',
+      };
+      setGpuHealth(offline);
+      return offline;
+    }
+  };
+
+  // 1-Tap Magic Link auto-connect (?gpu=https://...#gpu_token=mf_...)
+  // Fragment token is loaded strictly into RAM and stripped from the URL bar immediately.
+  const magicConnectHandledRef = useRef(false);
+  useEffect(() => {
+    if (magicConnectHandledRef.current || typeof window === 'undefined') return;
+    const parsed = parseMagicGpuConnectFromLocation(window.location.search, window.location.hash);
+    if (!parsed) return;
+    magicConnectHandledRef.current = true;
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('gpu');
+      cleanUrl.hash = '';
+      window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+    } catch {
+      // ignore history errors
+    }
+    setSharedWorkerUrl(parsed.url);
+    setSharedWorkerToken(parsed.token);
+    void handleTestGpuWorker({ url: parsed.url, token: parsed.token }).then((result) => {
+      if (result.status === 'connected') {
+        showToast(`Colab GPU connected: ${result.info?.gpuName || 'GPU ready'}`);
+      } else {
+        showToast(result.error || 'Could not reach the Colab GPU link yet.');
+      }
+    });
+  }, []);
 
   const [uploadPreference, setUploadPreference] = useState<'auto-most-free' | 'prefer-A' | 'prefer-B'>('auto-most-free');
   const [uploadProgress, setUploadProgress] = useState<{ fileName: string; uploaded: number; total: number } | null>(null);
@@ -710,7 +813,8 @@ export default function App() {
   const handleSaveActionModelToDrive = async (model: SavedActionModel) => {
     const slot = chooseSingleTargetSlot(model.sizeBytes);
     if (!slot) {
-      setActive('storage');
+      setResourcesSubView('storage');
+      setActive('resources');
       return;
     }
     patchSlot(slot, { busy: true, error: null });
@@ -740,7 +844,8 @@ export default function App() {
   const handleSaveTextModelToDrive = async (model: SavedModel) => {
     const slot = chooseSingleTargetSlot(model.sizeBytes);
     if (!slot) {
-      setActive('storage');
+      setResourcesSubView('storage');
+      setActive('resources');
       return;
     }
     patchSlot(slot, { busy: true, error: null });
@@ -995,6 +1100,10 @@ export default function App() {
         if (Array.isArray(saved.agentPlans)) setAgentPlans(saved.agentPlans);
         if (saved.multimodalArtifacts) setMultimodalArtifacts(saved.multimodalArtifacts);
         if (typeof saved.bpeTokenizerArtifact === 'string') setBpeTokenizerArtifact(saved.bpeTokenizerArtifact);
+        if (Array.isArray(saved.phasedPlans)) setPhasedPlans(recoverInterruptedPlans(saved.phasedPlans));
+        if (Array.isArray(saved.improvementHistory)) setImprovementHistory(saved.improvementHistory);
+        if (Array.isArray(saved.modelSnapshots)) setModelSnapshots(saved.modelSnapshots);
+        if (Array.isArray(saved.unifiedCreationRuns)) setUnifiedCreationRuns(saved.unifiedCreationRuns);
       }
       setHydrated(true);
     });
@@ -1023,11 +1132,16 @@ export default function App() {
       agentPlans,
       multimodalArtifacts,
       bpeTokenizerArtifact,
+      phasedPlans,
+      improvementHistory,
+      modelSnapshots,
+      unifiedCreationRuns,
     });
   }, [
     hydrated, accounts, strategy, shards, facts, models, actionModels, tasks, notes,
     actionLogs, cloudFileIndex, datasetManifests, modelBackups, ragChunks, conversationMemory,
-    modelRegistry, auditLogs, agentPlans, multimodalArtifacts, bpeTokenizerArtifact,
+    modelRegistry, auditLogs, agentPlans, multimodalArtifacts, bpeTokenizerArtifact, phasedPlans,
+    improvementHistory, modelSnapshots, unifiedCreationRuns,
   ]);
 
   const recordShardForFacts = (topic: string, newFacts: VerifiedFact[]) => {
@@ -1371,7 +1485,8 @@ export default function App() {
         accounts, strategy, shards, facts, models, actionModels, tasks, notes,
         actionLogs, cloudFileIndex, datasetManifests, modelBackups,
         ragChunks, conversationMemory, modelRegistry, auditLogs, agentPlans,
-        multimodalArtifacts, bpeTokenizerArtifact,
+        multimodalArtifacts, bpeTokenizerArtifact, phasedPlans,
+        improvementHistory, modelSnapshots, unifiedCreationRuns,
       },
       null,
       2
@@ -1404,6 +1519,18 @@ export default function App() {
     if (typeof parsed.bpeTokenizerArtifact === 'string' || parsed.bpeTokenizerArtifact === null) {
       setBpeTokenizerArtifact(parsed.bpeTokenizerArtifact);
     }
+    if (Array.isArray(parsed.phasedPlans)) {
+      setPhasedPlans(recoverInterruptedPlans(parsed.phasedPlans as PhasedTrainingPlan[]));
+    }
+    if (Array.isArray(parsed.improvementHistory)) {
+      setImprovementHistory(parsed.improvementHistory as ImprovementCycleRecord[]);
+    }
+    if (Array.isArray(parsed.modelSnapshots)) {
+      setModelSnapshots(parsed.modelSnapshots as PreservedModelSnapshot[]);
+    }
+    if (Array.isArray(parsed.unifiedCreationRuns)) {
+      setUnifiedCreationRuns(parsed.unifiedCreationRuns as UnifiedCreationRun[]);
+    }
     appendAudit('system', 'Full workspace metadata restored from JSON backup');
   };
 
@@ -1423,6 +1550,58 @@ export default function App() {
   };
 
   const connectedDriveCount = (driveSlots.A.token ? 1 : 0) + (driveSlots.B.token ? 1 : 0);
+  const gpuBadge = deriveGpuWorkerBadge(gpuHealth);
+
+  const renderImprovementView = () => (
+    <ContinuousImprovementView
+      models={models}
+      modelRegistry={modelRegistry}
+      facts={facts}
+      improvementHistory={improvementHistory}
+      modelSnapshots={modelSnapshots}
+      driveConnectedCount={connectedDriveCount}
+      sharedWorkerUrl={sharedWorkerUrl}
+      sharedWorkerToken={sharedWorkerToken}
+      onChangeFactsMerge={(incoming) => {
+        mergeFacts(incoming);
+        recordShardForFacts(incoming[0]?.topic || 'improvement', incoming);
+      }}
+      onPromoteCandidate={(candidate, snapshot, cycle) => {
+        setModelSnapshots((prev) => [snapshot, ...prev.filter((s) => s.snapshotId !== snapshot.snapshotId)].slice(0, 30));
+        setModels((prev) => [candidate, ...prev.filter((m) => m.id !== candidate.id)]);
+        setImprovementHistory((prev) => [cycle, ...prev].slice(0, 100));
+        setSelectedId(candidate.id);
+        setSelectedKind('text');
+        appendAudit('system', `Promoted ${candidate.name} v${candidate.version} after dual-set eval (${cycle.method})`);
+        showToast(`Promoted ${candidate.name} v${candidate.version}`);
+      }}
+      onRecordCycle={(cycle, snapshot) => {
+        if (snapshot) {
+          setModelSnapshots((prev) => [snapshot, ...prev.filter((s) => s.snapshotId !== snapshot.snapshotId)].slice(0, 30));
+        }
+        setImprovementHistory((prev) => [cycle, ...prev].slice(0, 100));
+        appendAudit('system', `Improvement cycle ${cycle.status}: ${cycle.modelName} (${cycle.method})`);
+      }}
+      onRollbackSnapshot={(snapshot, cycleId) => {
+        const restored = restoreModelFromSnapshot(snapshot);
+        setModels((prev) => [restored, ...prev.filter((m) => m.id !== restored.id)]);
+        setSelectedId(restored.id);
+        setSelectedKind('text');
+        if (cycleId) {
+          setImprovementHistory((prev) =>
+            prev.map((h) => (h.cycleId === cycleId ? { ...h, status: 'rolled-back' } : h))
+          );
+        }
+        appendAudit('system', `Rolled back ${restored.name} to preserved snapshot v${snapshot.version}`);
+        showToast(`Rolled back to ${restored.name} v${snapshot.version}`);
+      }}
+      onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
+      onOpenStorage={() => {
+        setResourcesSubView('storage');
+        setActive('resources');
+      }}
+    />
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f7f8fa] text-slate-900 overflow-x-hidden">
@@ -1431,7 +1610,10 @@ export default function App() {
         <div className="max-w-7xl mx-auto h-full px-4 lg:px-6 flex items-center justify-between gap-4">
           <button
             type="button"
-            onClick={() => setActive('overview')}
+            onClick={() => {
+              setCreateSubView('simple');
+              setActive('create');
+            }}
             className="flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-white">
@@ -1442,25 +1624,32 @@ export default function App() {
             </span>
           </button>
 
-          <nav aria-label="Primary" className="hidden lg:flex items-center gap-4 text-xs font-medium">
+          <nav aria-label="Primary" className="hidden md:flex items-center gap-6 text-sm font-medium">
             {TABS.map((tab) => {
               const isActive = active === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActive(tab.id)}
+                  onClick={() => {
+                    if (tab.id === 'create' && active === 'create' && createSubView !== 'simple') {
+                      setCreateSubView('simple');
+                    }
+                    setActive(tab.id);
+                  }}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'border-blue-600 text-slate-900 font-semibold'
                       : 'border-transparent text-slate-500 hover:text-slate-900'
                   }`}
                 >
                   {tab.label}
-                  {tab.id === 'storage' && connectedDriveCount > 0 && (
-                    <span className="ml-1 text-[10px] font-mono text-emerald-700">
-                      ({connectedDriveCount}/2)
+                  {tab.id === 'resources' && (gpuBadge.isConnected || connectedDriveCount > 0) && (
+                    <span className="ml-1.5 text-[10px] font-mono text-emerald-700">
+                      {gpuBadge.isConnected ? 'GPU' : ''}
+                      {gpuBadge.isConnected && connectedDriveCount > 0 ? '·' : ''}
+                      {connectedDriveCount > 0 ? `${connectedDriveCount}/2` : ''}
                     </span>
                   )}
                 </button>
@@ -1468,41 +1657,65 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton />
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
-                setTrainSubView('create');
-                setActive('train');
+                setResourcesSubView('gpu');
+                setActive('resources');
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+              aria-label={gpuBadge.isConnected ? 'GPU connected' : 'Connect GPU'}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                gpuBadge.isConnected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              New AI
+              <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {gpuBadge.isConnected ? 'GPU Ready' : 'Connect GPU'}
+              </span>
+              <span className="sm:hidden">GPU</span>
             </button>
+            <PWAInstallButton />
+            {!(active === 'create' && createSubView === 'simple') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateSubView('simple');
+                  setActive('create');
+                }}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Create AI</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      {/* Scrollable Mobile/Tablet Tab Bar (zero horizontal page overflow) */}
+      {/* Mobile Primary 4-Tab Bar */}
       <nav
         aria-label="Mobile"
-        className="lg:hidden bg-white border-b border-slate-200 px-3 py-2 overflow-x-auto"
+        className="md:hidden bg-white border-b border-slate-200 px-2 py-2"
       >
-        <div className="flex items-center gap-1.5 w-max">
+        <div className="grid grid-cols-4 gap-1">
           {TABS.map((tab) => {
             const isActive = active === tab.id;
+            const mobileLabel =
+              tab.id === 'resources' ? 'Settings' : tab.id === 'data' ? 'Data' : tab.label;
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActive(tab.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 ${
-                  isActive ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-600 hover:bg-slate-50'
+                aria-current={isActive ? 'page' : undefined}
+                className={`px-1.5 py-2 rounded-lg text-[11px] font-semibold text-center whitespace-nowrap truncate ${
+                  isActive ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-50'
                 }`}
               >
-                {tab.label}
+                {mobileLabel}
               </button>
             );
           })}
@@ -1511,182 +1724,55 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 lg:px-6 py-6">
-        {active === 'overview' && (
-          <div className="space-y-6">
-            <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-                Personal AI Model Factory &amp; Control Center
-              </h1>
-              <p className="text-sm text-slate-600 max-w-3xl">
-                Cloud-first platform built around Google Colab GPU training, independent dual-account
-                Google Drive storage (Account A &amp; B), multilingual BPE/data pipelines, scoped
-                agents, and transparent evaluation—with zero simulated metrics.
-              </p>
-            </section>
-
-            {/* Real Live State Cards */}
-            <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
-                <p className="text-[11px] font-medium text-slate-500">Registered Models</p>
-                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                  {models.length + actionModels.length + multimodalArtifacts.image.length + multimodalArtifacts.audio.length + multimodalArtifacts.video.length + multimodalArtifacts.multimodal.length}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  {models.length} text · {actionModels.length} action · {multimodalArtifacts.image.length + multimodalArtifacts.audio.length + multimodalArtifacts.video.length + multimodalArtifacts.multimodal.length} mm
-                </p>
-              </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
-                <p className="text-[11px] font-medium text-slate-500">Training Corpus</p>
-                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                  {facts.length}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  {facts.filter((f) => f.approved && f.status !== 'conflict').length} approved rows
-                </p>
-              </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
-                <p className="text-[11px] font-medium text-slate-500">Drive Accounts (API)</p>
-                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                  {connectedDriveCount} / 2
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  A: {driveSlots.A.token ? 'Online' : 'Offline'} · B: {driveSlots.B.token ? 'Online' : 'Offline'}
-                </p>
-              </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
-                <p className="text-[11px] font-medium text-slate-500">RAG Memory Chunks</p>
-                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                  {ragChunks.length}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  {cloudFileIndex.length} cloud files indexed
-                </p>
-              </div>
-            </section>
-
-            {/* Quick Navigation Cards */}
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {[
-                { id: 'studio' as NavSection, icon: Layers, title: 'Model Studio', desc: 'Stage 1–4 ModernGPT architecture builder, real VRAM estimator & BPE Tokenizer Lab.' },
-                { id: 'data' as NavSection, icon: Database, title: 'Data Engine', desc: 'Collect web facts, clean Unicode/Hindi text, mask PII, remove near-dups & leak-free splits.' },
-                { id: 'train' as NavSection, icon: Cpu, title: 'Train & Run', desc: 'Secured Colab GPU runner (Bearer token, pause/resume/eval) & local Action/Text AI builder.' },
-                { id: 'registry' as NavSection, icon: ClipboardList, title: 'Registry & Eval', desc: 'Origin labels, SHA-256 checksums, tokenizer fingerprints & transparent scorecards.' },
-                { id: 'agents' as NavSection, icon: Bot, title: 'Agents & RAG', desc: 'Scoped DAG planner with human approval gates, QA verification & hybrid BM25 RAG memory.' },
-                { id: 'storage' as NavSection, icon: Cloud, title: 'Cloud Storage', desc: 'Independent Account A & B OAuth, real quota detection & 5 MB resumable binary uploads.' },
-              ].map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActive(item.id)}
-                    className="text-left bg-white border border-slate-200 rounded-xl p-5 hover:border-blue-500 transition-colors space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="h-9 w-9 rounded-lg bg-slate-100 text-slate-800 flex items-center justify-center">
-                        <Icon className="h-4 w-4" aria-hidden="true" />
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                    </div>
-                    <h2 className="text-sm font-bold text-slate-900">{item.title}</h2>
-                    <p className="text-xs text-slate-600 leading-relaxed">{item.desc}</p>
-                  </button>
-                );
-              })}
-            </section>
-
-            {/* Honest Infrastructure Boundaries */}
-            <section className="rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                <ShieldCheck className="h-4 w-4 text-emerald-600 mt-0.5 shrink-0" />
-                <p>
-                  <strong>Honest capability note:</strong> Scratch 2B–5B LLM pretraining cannot fit on
-                  a single free Colab T4 GPU. Use <strong>Model Studio</strong> to validate Stage 1
-                  experiments (5M–15M) or switch to 4-bit QLoRA for fine-tuning pretrained models.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActive('security')}
-                className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
-              >
-                <Activity className="h-3.5 w-3.5" /> View Security &amp; Diagnostics
-              </button>
-            </section>
-          </div>
-        )}
-
-        {active === 'pipeline' && (
-          <GuidedPipelineView
-            facts={facts}
-            textModels={models}
-            actionModels={actionModels}
-            multimodalArtifacts={multimodalArtifacts}
-            collectedMediaPack={collectedMediaPack}
-            modelBackups={modelBackups}
-            driveConnectedCount={connectedDriveCount}
-            hasWorkerUrl={Boolean(sharedWorkerUrl.trim())}
-            onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
-            onNavigate={(section, opts) => {
-              if (opts?.trainSub) setTrainSubView(opts.trainSub);
-              if (opts?.createMode) setCreateInitialMode(opts.createMode);
-              if (opts?.improveId !== undefined) setImproveModelId(opts.improveId);
-              if (opts?.selectedId) setSelectedId(opts.selectedId);
-              if (opts?.selectedKind) setSelectedKind(opts.selectedKind);
-              setActive(section);
-            }}
-          />
-        )}
-
-        {active === 'studio' && (
-          <ModelStudioView
-            facts={facts}
-            archConfig={archConfig}
-            selectedGpuId={selectedGpuId}
-            savedBpeTokenizerJson={bpeTokenizerArtifact}
-            onSaveBpeTokenizer={setBpeTokenizerArtifact}
-            onChangeArchConfig={setArchConfig}
-            onChangeGpuId={setSelectedGpuId}
-            onOpenTrainer={() => {
-              setTrainSubView('create');
-              setActive('train');
-            }}
-          />
-        )}
-
-        {active === 'train' && (
+        {/* 1. CREATE AI — Default landing page & unified workflow */}
+        {active === 'create' && (
           <div className="space-y-4">
-            <div className="inline-flex rounded-lg bg-slate-200/70 p-1 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setTrainSubView('create')}
-                className={`px-3.5 py-1.5 rounded-md ${trainSubView === 'create' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}
-              >
-                Create &amp; Colab GPU
-              </button>
-              <button
-                type="button"
-                onClick={() => setTrainSubView('run')}
-                className={`px-3.5 py-1.5 rounded-md ${trainSubView === 'run' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}
-              >
-                Test &amp; Export
-              </button>
-              <button
-                type="button"
-                onClick={() => setTrainSubView('advanced')}
-                className={`px-3.5 py-1.5 rounded-md ${trainSubView === 'advanced' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}
-              >
-                Manual Text Trainer
-              </button>
-            </div>
+            {createSubView !== 'simple' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div className="inline-flex flex-wrap rounded-lg bg-slate-200/70 p-1 text-xs font-semibold gap-0.5">
+                  {(
+                    [
+                      { id: 'builder', label: 'Builder & Colab' },
+                      { id: 'studio', label: 'Model Architecture' },
+                      { id: 'phased', label: 'Phased Training' },
+                      { id: 'manual', label: 'Manual Trainer' },
+                      { id: 'improvement', label: 'Improvement' },
+                      { id: 'guide', label: 'Guide' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setCreateSubView(item.id)}
+                      className={`px-3 py-1.5 rounded-md whitespace-nowrap ${
+                        createSubView === item.id
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreateSubView('simple')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  Simple Mode
+                </button>
+              </div>
+            )}
 
-            {trainSubView === 'create' && (
+            {(createSubView === 'simple' || createSubView === 'builder') && (
               <CreateAIView
                 accounts={accounts}
                 facts={facts}
                 savedTextModels={models}
                 initialMode={createInitialMode}
                 initialImproveModelId={improveModelId}
+                forceAdvancedBuilder={createSubView === 'builder'}
                 autoLoopRunning={autoLoopRunning}
                 autoLoopProgress={autoLoopProgress}
                 autoLoopMessage={autoLoopMessage}
@@ -1704,23 +1790,177 @@ export default function App() {
                 onGoToRun={(id, kind) => {
                   setSelectedId(id);
                   setSelectedKind(kind);
-                  setTrainSubView('run');
+                  setModelsSubView('run');
+                  setActive('models');
                 }}
-                onOpenAdvancedTextTrainer={() => setTrainSubView('advanced')}
+                onOpenAdvancedTextTrainer={() => setCreateSubView('manual')}
                 onQuickCollectForGpu={handleQuickCollectForGpu}
                 driveConnectedCount={connectedDriveCount}
                 onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
                 sharedWorkerUrl={sharedWorkerUrl}
                 sharedWorkerToken={sharedWorkerToken}
+                gpuHealth={gpuHealth}
+                onOpenGpuSettings={() => {
+                  setResourcesSubView('gpu');
+                  setActive('resources');
+                }}
                 onChangeSharedWorkerUrl={setSharedWorkerUrl}
                 onChangeSharedWorkerToken={setSharedWorkerToken}
                 persistedMultimodalArtifacts={multimodalArtifacts}
                 onSaveMultimodalArtifact={handleSaveMultimodalArtifact}
                 collectedMediaPack={collectedMediaPack}
+                unifiedRuns={unifiedCreationRuns}
+                phasedPlans={phasedPlans}
+                onSaveUnifiedRun={(run) =>
+                  setUnifiedCreationRuns((prev) =>
+                    [run, ...prev.filter((r) => r.runId !== run.runId)].slice(0, 20)
+                  )
+                }
+                onAddPhasedPlan={(plan) =>
+                  setPhasedPlans((prev) => [plan, ...prev.filter((p) => p.id !== plan.id)].slice(0, 30))
+                }
+                onMergeFacts={(incoming, label) => {
+                  mergeFacts(incoming);
+                  recordShardForFacts(label, incoming);
+                }}
+                onUpdateMediaPack={(pack) => setCollectedMediaPack(pack)}
+                onSaveTextModel={(m) => {
+                  setModels((prev) => [m, ...prev.filter((x) => x.id !== m.id)]);
+                  setSelectedId(m.id);
+                  setSelectedKind('text');
+                }}
+                onOpenPhasedEngine={() => setCreateSubView('phased')}
+                onOpenImprovement={() => setCreateSubView('improvement')}
+                onOpenLibrary={() => {
+                  setModelsSubView('status');
+                  setActive('models');
+                }}
+                onOpenAdvancedMode={() => setCreateSubView('builder')}
               />
             )}
 
-            {trainSubView === 'run' && (
+            {createSubView === 'studio' && (
+              <ModelStudioView
+                facts={facts}
+                archConfig={archConfig}
+                selectedGpuId={selectedGpuId}
+                savedBpeTokenizerJson={bpeTokenizerArtifact}
+                onSaveBpeTokenizer={setBpeTokenizerArtifact}
+                onChangeArchConfig={setArchConfig}
+                onChangeGpuId={setSelectedGpuId}
+                onOpenTrainer={() => setCreateSubView('builder')}
+              />
+            )}
+
+            {createSubView === 'phased' && (
+              <PhasedTrainingView
+                facts={facts}
+                datasetManifests={datasetManifests}
+                collectedMediaPack={collectedMediaPack}
+                phasedPlans={phasedPlans}
+                onChangePhasedPlans={setPhasedPlans}
+                sharedWorkerUrl={sharedWorkerUrl}
+                sharedWorkerToken={sharedWorkerToken}
+                onChangeSharedWorkerUrl={setSharedWorkerUrl}
+                onChangeSharedWorkerToken={setSharedWorkerToken}
+              />
+            )}
+
+            {createSubView === 'manual' && (
+              <TrainView
+                facts={facts}
+                accounts={accounts}
+                onSaveModel={(m) => { setModels((prev) => [m, ...prev]); setSelectedId(m.id); setSelectedKind('text'); }}
+                onGoToCollect={() => {
+                  setDataSubView('collect');
+                  setActive('data');
+                }}
+              />
+            )}
+
+            {createSubView === 'improvement' && renderImprovementView()}
+
+            {createSubView === 'guide' && (
+              <GuidedPipelineView
+                facts={facts}
+                textModels={models}
+                actionModels={actionModels}
+                multimodalArtifacts={multimodalArtifacts}
+                collectedMediaPack={collectedMediaPack}
+                modelBackups={modelBackups}
+                driveConnectedCount={connectedDriveCount}
+                hasWorkerUrl={gpuBadge.isConnected}
+                onBackupModelBeforeUpgrade={handleBackupModelBeforeUpgrade}
+                onNavigate={(section, opts) => {
+                  if (opts?.createSub) setCreateSubView(opts.createSub);
+                  if (opts?.modelsSub) setModelsSubView(opts.modelsSub);
+                  if (opts?.dataSub) setDataSubView(opts.dataSub);
+                  if (opts?.resourcesSub) setResourcesSubView(opts.resourcesSub);
+                  if (opts?.createMode) setCreateInitialMode(opts.createMode);
+                  if (opts?.improveId !== undefined) setImproveModelId(opts.improveId);
+                  if (opts?.selectedId) setSelectedId(opts.selectedId);
+                  if (opts?.selectedKind) setSelectedKind(opts.selectedKind);
+                  setActive(section);
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        {/* 2. MY MODELS — Created models, honest status, checkpoints, eval & export */}
+        {active === 'models' && (
+          <div className="space-y-4">
+            <div className="inline-flex flex-wrap rounded-lg bg-slate-200/70 p-1 text-xs font-semibold gap-0.5">
+              {(
+                [
+                  { id: 'status', label: 'Models & Status' },
+                  { id: 'run', label: 'Test & Export' },
+                  { id: 'registry', label: 'Evaluation & Registry' },
+                  { id: 'improvement', label: 'Improvement' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setModelsSubView(item.id)}
+                  className={`px-3.5 py-1.5 rounded-md whitespace-nowrap ${
+                    modelsSubView === item.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {modelsSubView === 'status' && (
+              <MyModelsStatusPanel
+                textModels={models}
+                actionModels={actionModels}
+                multimodalArtifacts={multimodalArtifacts}
+                phasedPlans={phasedPlans}
+                unifiedRuns={unifiedCreationRuns}
+                modelSnapshots={modelSnapshots}
+                modelBackups={modelBackups}
+                onOpenRunModel={(id, kind) => {
+                  setSelectedId(id);
+                  setSelectedKind(kind);
+                  setModelsSubView('run');
+                }}
+                onOpenPhasedEngine={() => {
+                  setCreateSubView('phased');
+                  setActive('create');
+                }}
+                onOpenImprovement={() => setModelsSubView('improvement')}
+                onOpenCreateNew={() => {
+                  setCreateSubView('simple');
+                  setActive('create');
+                }}
+              />
+            )}
+
+            {modelsSubView === 'run' && (
               <RunExportView
                 actionModels={actionModels}
                 textModels={models}
@@ -1742,180 +1982,243 @@ export default function App() {
                   setActionModels((prev) => prev.map((m) => (m.id === model.id ? upgraded : m)));
                   showToast(`Retrained ${upgraded.name} v${upgraded.version}`);
                 }}
-                onImproveTextModel={(id) => { setImproveModelId(id); setCreateInitialMode('text'); setTrainSubView('create'); }}
-                onGoToCreate={() => setTrainSubView('create')}
+                onImproveTextModel={(id) => {
+                  setImproveModelId(id);
+                  setCreateInitialMode('text');
+                  setCreateSubView('builder');
+                  setActive('create');
+                }}
+                onGoToCreate={() => {
+                  setCreateSubView('simple');
+                  setActive('create');
+                }}
                 driveConnected={connectedDriveCount > 0}
                 onSaveActionModelToDrive={handleSaveActionModelToDrive}
                 onSaveTextModelToDrive={handleSaveTextModelToDrive}
                 localFolderName={localFolderHandle?.name ?? null}
                 onSaveActionModelToFolder={handleSaveActionModelToFolder}
-                onGoToStorage={() => setActive('storage')}
+                onGoToStorage={() => {
+                  setResourcesSubView('storage');
+                  setActive('resources');
+                }}
               />
             )}
 
-            {trainSubView === 'advanced' && (
-              <div className="space-y-4">
+            {modelsSubView === 'registry' && (
+              <RegistryEvalView
+                textModels={models}
+                actionModels={actionModels}
+                multimodalArtifacts={multimodalArtifacts}
+                registryEntries={modelRegistry}
+                onSaveEvalReport={handleSaveEvalReport}
+                onDeleteTextModel={handleDeleteTextModel}
+                onDeleteActionModel={handleDeleteActionModel}
+                onDeleteMultimodalArtifact={handleDeleteMultimodalArtifact}
+                onOpenMultimodal={() => {
+                  setCreateInitialMode('multimodal');
+                  setCreateSubView('builder');
+                  setActive('create');
+                }}
+                onOpenRun={(id, kind) => {
+                  setSelectedId(id);
+                  setSelectedKind(kind);
+                  setModelsSubView('run');
+                }}
+              />
+            )}
+
+            {modelsSubView === 'improvement' && renderImprovementView()}
+          </div>
+        )}
+
+        {/* 3. DATA & AGENTS — Dataset collection, metadata validation & AI agents */}
+        {active === 'data' && (
+          <div className="space-y-4">
+            <div className="inline-flex flex-wrap rounded-lg bg-slate-200/70 p-1 text-xs font-semibold gap-0.5">
+              {(
+                [
+                  { id: 'collect', label: 'Datasets & Validation' },
+                  { id: 'agents', label: 'AI Agents & RAG' },
+                ] as const
+              ).map((item) => (
                 <button
+                  key={item.id}
                   type="button"
-                  onClick={() => setTrainSubView('create')}
-                  className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+                  onClick={() => setDataSubView(item.id)}
+                  className={`px-3.5 py-1.5 rounded-md whitespace-nowrap ${
+                    dataSubView === item.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
                 >
-                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                  Back to Builder
+                  {item.label}
                 </button>
-                <TrainView
-                  facts={facts}
-                  accounts={accounts}
-                  onSaveModel={(m) => { setModels((prev) => [m, ...prev]); setSelectedId(m.id); setSelectedKind('text'); }}
-                  onGoToCollect={() => setActive('data')}
-                />
-              </div>
+              ))}
+            </div>
+
+            {dataSubView === 'collect' && (
+              <CollectView
+                facts={facts}
+                lastDocuments={lastDocuments}
+                lastStatuses={lastStatuses}
+                onCollect={handleCollect}
+                onDeepCrossVerify={handleDeepCrossVerify}
+                onToggleApprove={(factId) => setFacts((prev) => prev.map((f) => (f.id === factId ? { ...f, approved: !f.approved } : f)))}
+                onDeleteFact={(factId) => setFacts((prev) => prev.filter((f) => f.id !== factId))}
+                onAddManualFact={(topic, statement) =>
+                  setFacts((prev) => [
+                    {
+                      id: `manual_${Date.now()}`,
+                      topic,
+                      statement,
+                      status: 'single',
+                      confidence: 70,
+                      corroborationCount: 1,
+                      distinctSources: 1,
+                      citations: [],
+                      approved: true,
+                      addedAt: new Date().toISOString(),
+                      aiNote: 'User-entered statement (unverified against external sources).',
+                    },
+                    ...prev,
+                  ])
+                }
+                onImportBulkFacts={(incoming, label) => { mergeFacts(incoming); recordShardForFacts(label, incoming); showToast(`Imported ${incoming.length} rows`); }}
+                onGoToTrain={() => {
+                  setCreateSubView('manual');
+                  setActive('create');
+                }}
+                onIndexToRag={handleIndexCleanDocsToRag}
+                collecting={collecting}
+                verifyingAi={verifyingAi}
+                errorMessage={collectError}
+              />
+            )}
+
+            {dataSubView === 'agents' && (
+              <AgentRagView
+                facts={facts}
+                archConfig={archConfig}
+                selectedGpuId={selectedGpuId}
+                ragChunks={ragChunks}
+                conversationMemory={conversationMemory}
+                agentPlans={agentPlans}
+                onUpdateRagChunks={setRagChunks}
+                onAddConversationTurn={(turn) => setConversationMemory((prev) => [turn, ...prev].slice(0, 60))}
+                onSaveAgentPlans={setAgentPlans}
+                onAddTask={(text) => setTasks((prev) => [{ id: `task_${Date.now()}`, text, done: false, createdAt: new Date().toISOString() }, ...prev])}
+                onAddNote={(text) => setNotes((prev) => [{ id: `note_${Date.now()}`, text, createdAt: new Date().toISOString() }, ...prev])}
+                taskTextsSnapshot={() => tasksRef.current.map((t) => t.text)}
+                noteTextsSnapshot={() => notesRef.current.map((n) => n.text)}
+                sharedWorkerUrl={sharedWorkerUrl}
+                sharedWorkerToken={sharedWorkerToken}
+                onChangeSharedWorkerUrl={setSharedWorkerUrl}
+                onChangeSharedWorkerToken={setSharedWorkerToken}
+                savedTextModels={models}
+                collectedMediaPack={collectedMediaPack}
+                onUpdateMediaPack={setCollectedMediaPack}
+                onQuickCollectText={handleQuickCollectForGpu}
+                onSaveMultimodalArtifact={handleSaveMultimodalArtifact}
+                onOpenMultimodalLab={() => {
+                  setCreateInitialMode('multimodal');
+                  setCreateSubView('builder');
+                  setActive('create');
+                }}
+              />
             )}
           </div>
         )}
 
-        {active === 'data' && (
-          <CollectView
-            facts={facts}
-            lastDocuments={lastDocuments}
-            lastStatuses={lastStatuses}
-            onCollect={handleCollect}
-            onDeepCrossVerify={handleDeepCrossVerify}
-            onToggleApprove={(factId) => setFacts((prev) => prev.map((f) => (f.id === factId ? { ...f, approved: !f.approved } : f)))}
-            onDeleteFact={(factId) => setFacts((prev) => prev.filter((f) => f.id !== factId))}
-            onAddManualFact={(topic, statement) =>
-              setFacts((prev) => [
-                {
-                  id: `manual_${Date.now()}`,
-                  topic,
-                  statement,
-                  status: 'single',
-                  confidence: 70,
-                  corroborationCount: 1,
-                  distinctSources: 1,
-                  citations: [],
-                  approved: true,
-                  addedAt: new Date().toISOString(),
-                  aiNote: 'User-entered statement (unverified against external sources).',
-                },
-                ...prev,
-              ])
-            }
-            onImportBulkFacts={(incoming, label) => { mergeFacts(incoming); recordShardForFacts(label, incoming); showToast(`Imported ${incoming.length} rows`); }}
-            onGoToTrain={() => { setTrainSubView('advanced'); setActive('train'); }}
-            onIndexToRag={handleIndexCleanDocsToRag}
-            collecting={collecting}
-            verifyingAi={verifyingAi}
-            errorMessage={collectError}
-          />
-        )}
+        {/* 4. RESOURCES & SETTINGS — GPU worker health, storage accounts & backup */}
+        {active === 'resources' && (
+          <div className="space-y-4">
+            <div className="inline-flex flex-wrap rounded-lg bg-slate-200/70 p-1 text-xs font-semibold gap-0.5">
+              {(
+                [
+                  { id: 'gpu', label: 'GPU Worker' },
+                  { id: 'storage', label: 'Cloud Storage' },
+                  { id: 'security', label: 'Security & Backup' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setResourcesSubView(item.id)}
+                  className={`px-3.5 py-1.5 rounded-md whitespace-nowrap ${
+                    resourcesSubView === item.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
 
-        {active === 'registry' && (
-          <RegistryEvalView
-            textModels={models}
-            actionModels={actionModels}
-            multimodalArtifacts={multimodalArtifacts}
-            registryEntries={modelRegistry}
-            onSaveEvalReport={handleSaveEvalReport}
-            onDeleteTextModel={handleDeleteTextModel}
-            onDeleteActionModel={handleDeleteActionModel}
-            onDeleteMultimodalArtifact={handleDeleteMultimodalArtifact}
-            onOpenMultimodal={() => {
-              setCreateInitialMode('multimodal');
-              setTrainSubView('create');
-              setActive('train');
-            }}
-            onOpenRun={(id, kind) => {
-              setSelectedId(id);
-              setSelectedKind(kind);
-              setTrainSubView('run');
-              setActive('train');
-            }}
-          />
-        )}
+            {resourcesSubView === 'gpu' && (
+              <ResourcesSettingsPanel
+                workerUrl={sharedWorkerUrl}
+                workerToken={sharedWorkerToken}
+                gpuHealth={gpuHealth}
+                onChangeWorkerUrl={setSharedWorkerUrl}
+                onChangeWorkerToken={setSharedWorkerToken}
+                onTestConnection={handleTestGpuWorker}
+                onResetConnection={() => setGpuHealth(createUncheckedGpuHealth(sharedWorkerUrl))}
+              />
+            )}
 
-        {active === 'agents' && (
-          <AgentRagView
-            facts={facts}
-            archConfig={archConfig}
-            selectedGpuId={selectedGpuId}
-            ragChunks={ragChunks}
-            conversationMemory={conversationMemory}
-            agentPlans={agentPlans}
-            onUpdateRagChunks={setRagChunks}
-            onAddConversationTurn={(turn) => setConversationMemory((prev) => [turn, ...prev].slice(0, 60))}
-            onSaveAgentPlans={setAgentPlans}
-            onAddTask={(text) => setTasks((prev) => [{ id: `task_${Date.now()}`, text, done: false, createdAt: new Date().toISOString() }, ...prev])}
-            onAddNote={(text) => setNotes((prev) => [{ id: `note_${Date.now()}`, text, createdAt: new Date().toISOString() }, ...prev])}
-            taskTextsSnapshot={() => tasksRef.current.map((t) => t.text)}
-            noteTextsSnapshot={() => notesRef.current.map((n) => n.text)}
-            sharedWorkerUrl={sharedWorkerUrl}
-            sharedWorkerToken={sharedWorkerToken}
-            onChangeSharedWorkerUrl={setSharedWorkerUrl}
-            onChangeSharedWorkerToken={setSharedWorkerToken}
-            savedTextModels={models}
-            collectedMediaPack={collectedMediaPack}
-            onUpdateMediaPack={setCollectedMediaPack}
-            onQuickCollectText={handleQuickCollectForGpu}
-            onSaveMultimodalArtifact={handleSaveMultimodalArtifact}
-            onOpenMultimodalLab={() => {
-              setCreateInitialMode('multimodal');
-              setTrainSubView('create');
-              setActive('train');
-            }}
-          />
-        )}
+            {resourcesSubView === 'storage' && (
+              <StorageView
+                accounts={accounts}
+                strategy={strategy}
+                shards={shards}
+                models={models}
+                actionModels={actionModels}
+                driveA={toDriveViewState('A')}
+                driveB={toDriveViewState('B')}
+                cloudFileIndex={cloudFileIndex}
+                datasetManifests={datasetManifests}
+                modelBackups={modelBackups}
+                shardProgress={shardProgress}
+                uploadPreference={uploadPreference}
+                uploadProgress={uploadProgress}
+                onChangeUploadPreference={setUploadPreference}
+                onConnectDriveSlot={handleConnectDriveSlot}
+                onDisconnectDriveSlot={handleDisconnectDriveSlot}
+                onRefreshDriveSlot={(slot) => refreshDriveSlot(slot)}
+                onSyncAllToDrive={handleSyncAllToDrive}
+                onUploadFactsToDrive={handleUploadFactsToDrive}
+                onUploadBinaryFile={handleUploadBinaryFile}
+                onShardedDatasetUpload={(file, size) => handleShardedDatasetUpload(file, size)}
+                onRetryDatasetManifest={handleRetryDatasetManifest}
+                onReconstructDataset={handleReconstructDataset}
+                onDownloadDriveFile={handleDownloadDriveFile}
+                onImportDriveModel={handleImportDriveModel}
+                onImportDriveDataset={handleImportDriveDataset}
+                onDeleteDriveFile={handleDeleteDriveFile}
+                localFolderName={localFolderHandle?.name ?? null}
+                localFolderFiles={localFolderFiles}
+                localFolderBusy={localFolderBusy}
+                onConnectLocalFolder={handleConnectLocalFolder}
+                onSyncAllToLocalFolder={handleSyncAllToLocalFolder}
+                onDisconnectLocalFolder={() => { setLocalFolderHandle(null); setLocalFolderFiles([]); }}
+                onChangeStrategy={setStrategy}
+                onAddAccount={(payload) => setAccounts((prev) => [...prev, { ...payload, id: `acc_${Date.now()}`, usedGb: 0, trackedMb: 0, createdAt: new Date().toISOString() }])}
+                onToggleAccount={(id) => setAccounts((prev) => prev.map((a) => (a.id === id ? { ...a, connected: !a.connected } : a)))}
+                onRemoveAccount={(id) => setAccounts((prev) => (prev.length > 1 ? prev.filter((a) => a.id !== id) : prev))}
+              />
+            )}
 
-        {active === 'storage' && (
-          <StorageView
-            accounts={accounts}
-            strategy={strategy}
-            shards={shards}
-            models={models}
-            actionModels={actionModels}
-            driveA={toDriveViewState('A')}
-            driveB={toDriveViewState('B')}
-            cloudFileIndex={cloudFileIndex}
-            datasetManifests={datasetManifests}
-            modelBackups={modelBackups}
-            shardProgress={shardProgress}
-            uploadPreference={uploadPreference}
-            uploadProgress={uploadProgress}
-            onChangeUploadPreference={setUploadPreference}
-            onConnectDriveSlot={handleConnectDriveSlot}
-            onDisconnectDriveSlot={handleDisconnectDriveSlot}
-            onRefreshDriveSlot={(slot) => refreshDriveSlot(slot)}
-            onSyncAllToDrive={handleSyncAllToDrive}
-            onUploadFactsToDrive={handleUploadFactsToDrive}
-            onUploadBinaryFile={handleUploadBinaryFile}
-            onShardedDatasetUpload={(file, size) => handleShardedDatasetUpload(file, size)}
-            onRetryDatasetManifest={handleRetryDatasetManifest}
-            onReconstructDataset={handleReconstructDataset}
-            onDownloadDriveFile={handleDownloadDriveFile}
-            onImportDriveModel={handleImportDriveModel}
-            onImportDriveDataset={handleImportDriveDataset}
-            onDeleteDriveFile={handleDeleteDriveFile}
-            localFolderName={localFolderHandle?.name ?? null}
-            localFolderFiles={localFolderFiles}
-            localFolderBusy={localFolderBusy}
-            onConnectLocalFolder={handleConnectLocalFolder}
-            onSyncAllToLocalFolder={handleSyncAllToLocalFolder}
-            onDisconnectLocalFolder={() => { setLocalFolderHandle(null); setLocalFolderFiles([]); }}
-            onChangeStrategy={setStrategy}
-            onAddAccount={(payload) => setAccounts((prev) => [...prev, { ...payload, id: `acc_${Date.now()}`, usedGb: 0, trackedMb: 0, createdAt: new Date().toISOString() }])}
-            onToggleAccount={(id) => setAccounts((prev) => prev.map((a) => (a.id === id ? { ...a, connected: !a.connected } : a)))}
-            onRemoveAccount={(id) => setAccounts((prev) => (prev.length > 1 ? prev.filter((a) => a.id !== id) : prev))}
-          />
-        )}
-
-        {active === 'security' && (
-          <SecurityDiagnosticsView
-            facts={facts}
-            ragChunks={ragChunks}
-            auditLogs={auditLogs}
-            onExportWorkspaceBackup={handleExportWorkspaceBackup}
-            onRestoreWorkspaceBackup={handleRestoreWorkspaceBackup}
-          />
+            {resourcesSubView === 'security' && (
+              <SecurityDiagnosticsView
+                facts={facts}
+                ragChunks={ragChunks}
+                auditLogs={auditLogs}
+                onExportWorkspaceBackup={handleExportWorkspaceBackup}
+                onRestoreWorkspaceBackup={handleRestoreWorkspaceBackup}
+              />
+            )}
+          </div>
         )}
       </main>
 

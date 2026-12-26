@@ -1,13 +1,4 @@
-export type NavSection =
-  | 'overview'
-  | 'pipeline'
-  | 'studio'
-  | 'data'
-  | 'train'
-  | 'registry'
-  | 'agents'
-  | 'storage'
-  | 'security';
+export type NavSection = 'create' | 'models' | 'data' | 'resources';
 
 export type ArchitectureType = 'mlp' | 'transformer' | 'gru';
 

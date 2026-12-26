@@ -11,6 +11,22 @@
  *   - GPU Upgrade Planner Agent (prepares real Colab PyTorch v4 training/upgrade payloads)
  */
 
+import type {
+  DatasetDownloadStatus,
+  HfDatasetDetail,
+  HfDatasetSummary,
+  MediaFieldKey,
+  MetadataFieldState,
+} from './metadataNormalizer.ts';
+
+export type {
+  DatasetDownloadStatus,
+  HfDatasetDetail,
+  HfDatasetSummary,
+  MediaFieldKey,
+  MetadataFieldState,
+};
+
 export type MediaModality = 'image' | 'audio' | 'video' | 'text' | 'multimodal';
 
 export type AgentLaneId =
@@ -31,24 +47,23 @@ export interface CollectedMediaItem {
   url: string;
   thumbnailUrl?: string;
   pageUrl?: string;
-  mimeType: string;
-  license: string;
-  author?: string;
-  width?: number;
-  height?: number;
-  durationSec?: number;
-  sizeBytes?: number;
+  sourceUrl?: string;
+  mimeType: string | null;
+  license: string | null;
+  licenseUrl?: string | null;
+  author?: string | null;
+  attribution?: string | null;
+  width?: number | null;
+  height?: number | null;
+  durationSec?: number | null;
+  sizeBytes?: number | null;
   label: string;
   fetchedAt: string;
-}
-
-export interface HfDatasetSummary {
-  id: string;
-  author: string;
-  downloads: number;
-  likes: number;
-  pipelineTag?: string;
-  gated: boolean;
+  retrievedAt?: string;
+  downloadStatus?: DatasetDownloadStatus;
+  metadataStatus?: 'complete' | 'partial';
+  fieldStates?: Partial<Record<MediaFieldKey, MetadataFieldState>>;
+  metadataWarnings?: string[];
 }
 
 export interface CollectedMediaPack {
@@ -59,6 +74,14 @@ export interface CollectedMediaPack {
   video: CollectedMediaItem[];
   textFactCount: number;
   hfDatasets: HfDatasetSummary[];
+  hfDatasetDetails?: Record<string, HfDatasetDetail>;
+  warnings?: string[];
+  downloadedImageCount?: number;
+  datasetReadinessStatus?:
+    | 'search-results-only'
+    | 'metadata-prepared'
+    | 'partially-downloaded'
+    | 'ready-for-training';
   notes: string[];
 }
 
@@ -124,6 +147,10 @@ export const EMPTY_MEDIA_PACK = (topic = ''): CollectedMediaPack => ({
   video: [],
   textFactCount: 0,
   hfDatasets: [],
+  hfDatasetDetails: {},
+  warnings: [],
+  downloadedImageCount: 0,
+  datasetReadinessStatus: 'search-results-only',
   notes: [],
 });
 
@@ -299,10 +326,12 @@ export async function executeParallelLanes<T>(
 /**
  * Exports collected multimodal media metadata into a clean JSONL manifest suitable for
  * Google Colab GPU download & PyTorch training pipelines.
+ * Clearly distinguishes metadata entries from genuinely downloaded training bytes.
  */
 export function buildMultimodalDatasetJsonl(pack: CollectedMediaPack): string {
   const rows: string[] = [];
   const pushItem = (item: CollectedMediaItem) => {
+    const retrievedAt = item.retrievedAt || item.fetchedAt;
     rows.push(
       JSON.stringify({
         modality: item.modality,
@@ -310,15 +339,24 @@ export function buildMultimodalDatasetJsonl(pack: CollectedMediaPack): string {
         title: item.title,
         url: item.url,
         thumbnailUrl: item.thumbnailUrl ?? null,
-        mimeType: item.mimeType,
-        license: item.license,
+        sourceUrl: item.sourceUrl ?? item.pageUrl ?? null,
+        pageUrl: item.pageUrl ?? item.sourceUrl ?? null,
+        mimeType: item.mimeType ?? null,
+        license: item.license ?? null,
+        licenseUrl: item.licenseUrl ?? null,
         author: item.author ?? null,
+        attribution: item.attribution ?? null,
         source: item.source,
-        pageUrl: item.pageUrl ?? null,
         width: item.width ?? null,
         height: item.height ?? null,
         durationSec: item.durationSec ?? null,
+        sizeBytes: item.sizeBytes ?? null,
+        downloadStatus: item.downloadStatus ?? 'search-result-only',
+        metadataStatus: item.metadataStatus ?? 'partial',
+        fieldStates: item.fieldStates ?? null,
+        metadataWarnings: item.metadataWarnings ?? [],
         topic: pack.topic,
+        retrievedAt,
         collectedAt: item.fetchedAt,
       })
     );
@@ -331,35 +369,66 @@ export function buildMultimodalDatasetJsonl(pack: CollectedMediaPack): string {
 
 /**
  * Summarizes real training-readiness for a collected media pack honestly.
+ * Search results and metadata records are NEVER treated as downloaded training data.
  */
 export function evaluateMediaPackReadiness(pack: CollectedMediaPack): {
   totalMedia: number;
+  metadataVerifiedCount: number;
+  downloadedCount: number;
+  partialMetadataCount: number;
   imageReady: boolean;
   audioReady: boolean;
   videoReady: boolean;
   multimodalReady: boolean;
+  hasDownloadedTrainingData: boolean;
   message: string;
 } {
-  const totalMedia = pack.images.length + pack.audio.length + pack.video.length;
+  const allItems = [...pack.images, ...pack.audio, ...pack.video];
+  const totalMedia = allItems.length;
+  const metadataVerifiedCount = allItems.filter(
+    (it) => it.downloadStatus === 'metadata-fetched' || it.downloadStatus === 'downloaded'
+  ).length;
+  const partialMetadataCount = allItems.filter((it) => it.metadataStatus === 'partial').length;
+  const downloadedCount =
+    Math.max(
+      pack.downloadedImageCount ?? 0,
+      allItems.filter((it) => it.downloadStatus === 'downloaded').length
+    );
+
   const imageReady = pack.images.length >= 2;
   const audioReady = pack.audio.length >= 1;
   const videoReady = pack.video.length >= 1;
   const multimodalReady = imageReady && (audioReady || pack.textFactCount > 0);
+  const hasDownloadedTrainingData = downloadedCount >= 2;
+
   const parts: string[] = [];
   if (pack.images.length > 0) parts.push(`${pack.images.length} images`);
   if (pack.audio.length > 0) parts.push(`${pack.audio.length} audio`);
   if (pack.video.length > 0) parts.push(`${pack.video.length} video`);
+  if (pack.hfDatasets.length > 0) parts.push(`${pack.hfDatasets.length} HF datasets`);
   if (pack.textFactCount > 0) parts.push(`${pack.textFactCount} text facts`);
+
+  let message = 'No media indexed yet. Run parallel agents to search and inspect open-licensed datasets.';
+  if (parts.length > 0) {
+    const dlNote =
+      downloadedCount > 0
+        ? ` · ${downloadedCount} image bytes verified/downloaded`
+        : ' · Search metadata only (not yet downloaded)';
+    const gapNote = partialMetadataCount > 0 ? ` · ${partialMetadataCount} partial metadata` : '';
+    message = `Indexed: ${parts.join(' · ')}${dlNote}${gapNote}`;
+  }
+
   return {
     totalMedia,
+    metadataVerifiedCount,
+    downloadedCount,
+    partialMetadataCount,
     imageReady,
     audioReady,
     videoReady,
     multimodalReady,
-    message:
-      parts.length > 0
-        ? `Ready pack: ${parts.join(' · ')}`
-        : 'No media collected yet. Run parallel agents to gather real open-licensed samples.',
+    hasDownloadedTrainingData,
+    message,
   };
 }
 
@@ -406,6 +475,10 @@ export const WORKSPACE_BACKUP_KEYS = [
   'agentPlans',
   'multimodalArtifacts',
   'bpeTokenizerArtifact',
+  'phasedPlans',
+  'improvementHistory',
+  'modelSnapshots',
+  'unifiedCreationRuns',
 ] as const;
 
 export type WorkspaceBackupKey = (typeof WORKSPACE_BACKUP_KEYS)[number];

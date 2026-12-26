@@ -23,11 +23,13 @@ import {
   type AgentProviderStatus,
   type CollectedMediaItem,
   type CollectedMediaPack,
+  type HfDatasetDetail,
   type HfDatasetSummary,
   type MediaModality,
   type ParallelAgentLaneState,
   type ParallelAgentPlanResult,
 } from '../lib/parallelAgentWorkflow';
+import { formatBytes } from '../lib/metadataNormalizer';
 import {
   pollGpuJobStatus,
   submitMultimodalGpuJob,
@@ -38,6 +40,7 @@ import { downloadTextFile, slugify } from '../lib/exporters';
 import type { PersistedMultimodalArtifacts, PersistedMultimodalItem } from '../lib/storageDb';
 import type { SavedModel } from '../types';
 import { LossChart } from './LossChart';
+import { HfDatasetInspector } from './HfDatasetInspector';
 
 interface ParallelAgentHubProps {
   sharedWorkerUrl: string;
@@ -127,6 +130,14 @@ export function ParallelAgentHub({
   const [trainingWebCnn, setTrainingWebCnn] = useState(false);
   const [webCnnResult, setWebCnnResult] = useState<string | null>(null);
 
+  // Full Hugging Face dataset metadata inspector state
+  const [hfLoadingId, setHfLoadingId] = useState<string | null>(null);
+  const [hfInspectError, setHfInspectError] = useState<string | null>(null);
+  const [openHfDetailId, setOpenHfDetailId] = useState<string | null>(null);
+  const [hfDetailsMap, setHfDetailsMap] = useState<Record<string, HfDatasetDetail>>(
+    collectedMediaPack?.hfDatasetDetails ?? {}
+  );
+
   // Live Colab GPU multimodal upgrade job polling
   const [gpuBusy, setGpuBusy] = useState(false);
   const [gpuJobId, setGpuJobId] = useState<string | null>(null);
@@ -207,6 +218,7 @@ export function ParallelAgentHub({
       const imagesCollected: CollectedMediaItem[] = [];
       const audioCollected: CollectedMediaItem[] = [];
       const videoCollected: CollectedMediaItem[] = [];
+      const collectWarnings: string[] = [];
       let textFactsAdded = 0;
       const hfFound: HfDatasetSummary[] = [];
 
@@ -231,10 +243,15 @@ export function ParallelAgentHub({
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Image search failed');
             const items = Array.isArray(data.items) ? (data.items as CollectedMediaItem[]) : [];
+            const warns = Array.isArray(data.warnings) ? (data.warnings as string[]) : [];
+            collectWarnings.push(...warns.map((w) => `[Image] ${w}`));
             imagesCollected.push(...items);
+            const partialN = items.filter((it) => it.metadataStatus === 'partial').length;
             return {
               itemCount: items.length,
-              summary: `${items.length} open CC images collected`,
+              summary:
+                `${items.length} image metadata refs indexed (not downloaded)` +
+                (partialN > 0 ? ` · ${partialN} partial` : ''),
               data: items,
             };
           },
@@ -260,10 +277,15 @@ export function ParallelAgentHub({
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Audio search failed');
             const items = Array.isArray(data.items) ? (data.items as CollectedMediaItem[]) : [];
+            const warns = Array.isArray(data.warnings) ? (data.warnings as string[]) : [];
+            collectWarnings.push(...warns.map((w) => `[Audio] ${w}`));
             audioCollected.push(...items);
+            const partialN = items.filter((it) => it.metadataStatus === 'partial').length;
             return {
               itemCount: items.length,
-              summary: `${items.length} open audio clips collected`,
+              summary:
+                `${items.length} audio metadata refs indexed (not downloaded)` +
+                (partialN > 0 ? ` · ${partialN} partial` : ''),
               data: items,
             };
           },
@@ -289,10 +311,15 @@ export function ParallelAgentHub({
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Video search failed');
             const items = Array.isArray(data.items) ? (data.items as CollectedMediaItem[]) : [];
+            const warns = Array.isArray(data.warnings) ? (data.warnings as string[]) : [];
+            collectWarnings.push(...warns.map((w) => `[Video] ${w}`));
             videoCollected.push(...items);
+            const partialN = items.filter((it) => it.metadataStatus === 'partial').length;
             return {
               itemCount: items.length,
-              summary: `${items.length} open video clips collected`,
+              summary:
+                `${items.length} video metadata refs indexed (not downloaded)` +
+                (partialN > 0 ? ` · ${partialN} partial` : ''),
               data: items,
             };
           },
@@ -393,6 +420,10 @@ export function ParallelAgentHub({
         video: deduplicateMediaItems(videoCollected),
         textFactCount: textFactsAdded,
         hfDatasets: hfFound,
+        hfDatasetDetails: hfDetailsMap,
+        warnings: Array.from(new Set(collectWarnings)).slice(0, 12),
+        downloadedImageCount: 0,
+        datasetReadinessStatus: 'metadata-prepared',
         notes: [plan.upgradeStrategy],
       };
       onUpdateMediaPack(nextPack);
@@ -401,8 +432,8 @@ export function ParallelAgentHub({
       const failCount = exec.lanes.filter((l) => l.status === 'failed').length;
       setRunSummary(
         `Finished ${okCount}/${exec.lanes.length} parallel agents in ${(exec.totalDurationMs / 1000).toFixed(1)}s` +
-          (failCount > 0 ? ` (${failCount} partial error — other data saved)` : '') +
-          `. Collected ${nextPack.images.length} images, ${nextPack.audio.length} audio, ${nextPack.video.length} video, ${nextPack.hfDatasets.length} HF datasets.`
+          (failCount > 0 ? ` (${failCount} partial error — other metadata saved)` : '') +
+          `. Indexed ${nextPack.images.length} images, ${nextPack.audio.length} audio, ${nextPack.video.length} video, ${nextPack.hfDatasets.length} HF datasets (metadata only — download bytes before training).`
       );
       if (nextPack.images.length > 0) setMediaTab('image');
       else if (nextPack.audio.length > 0) setMediaTab('audio');
@@ -468,17 +499,54 @@ export function ParallelAgentHub({
         id: `mm_agent_img_${Date.now()}`,
         name: ckpt.name,
         schema: ckpt.schema,
-        summary: `Trained from ${realSamples.length} web images (${collectedMediaPack?.topic}) · held-out ${ckpt.metrics.valAccuracy}%`,
+        summary: `Trained from ${realSamples.length} downloaded web images (${collectedMediaPack?.topic}) · held-out ${ckpt.metrics.valAccuracy}%`,
         createdAt: new Date().toISOString(),
         payload: JSON.stringify(ckpt),
       });
+      if (collectedMediaPack) {
+        onUpdateMediaPack({
+          ...collectedMediaPack,
+          downloadedImageCount: realSamples.length,
+          datasetReadinessStatus: 'partially-downloaded',
+        });
+      }
       setWebCnnResult(
-        `Trained & saved "${ckpt.name}" on ${realSamples.length} real web images (${ckpt.parameterCount.toLocaleString()} weights, held-out acc ${ckpt.metrics.valAccuracy}%). Visible in Registry & Eval and Multimodal Lab.`
+        `Downloaded & decoded ${realSamples.length} of ${Math.min(10, items.length)} real web images, trained "${ckpt.name}" (${ckpt.parameterCount.toLocaleString()} weights, held-out acc ${ckpt.metrics.valAccuracy}%). Visible in Registry & Eval and Multimodal Lab.`
       );
     } catch (err) {
       setWebCnnResult(err instanceof Error ? err.message : 'Browser image training failed.');
     } finally {
       setTrainingWebCnn(false);
+    }
+  };
+
+  const handleInspectHfDataset = async (datasetId: string) => {
+    if (openHfDetailId === datasetId && hfDetailsMap[datasetId]) {
+      setOpenHfDetailId(null);
+      return;
+    }
+    setOpenHfDetailId(datasetId);
+    setHfInspectError(null);
+    if (hfDetailsMap[datasetId]) return;
+
+    setHfLoadingId(datasetId);
+    try {
+      const res = await fetch(`/api/hf/dataset?id=${encodeURIComponent(datasetId)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Metadata lookup HTTP ${res.status}`);
+      const detail = data as HfDatasetDetail;
+      const nextMap = { ...hfDetailsMap, [datasetId]: detail };
+      setHfDetailsMap(nextMap);
+      if (collectedMediaPack) {
+        onUpdateMediaPack({
+          ...collectedMediaPack,
+          hfDatasetDetails: nextMap,
+        });
+      }
+    } catch (err) {
+      setHfInspectError(err instanceof Error ? err.message : 'Could not fetch Hugging Face metadata.');
+    } finally {
+      setHfLoadingId(null);
     }
   };
 
@@ -787,6 +855,19 @@ export function ParallelAgentHub({
             </p>
           )}
 
+          {collectedMediaPack.warnings && collectedMediaPack.warnings.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-1 text-[11px] text-amber-900">
+              <p className="font-semibold">
+                Partial metadata notes ({collectedMediaPack.warnings.length}) — missing fields are not invented
+              </p>
+              <ul className="list-disc pl-4 space-y-0.5">
+                {collectedMediaPack.warnings.slice(0, 6).map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Media Result Tabs */}
           <div className="flex flex-wrap gap-1 border-b border-slate-200 pb-2 text-xs">
             {(
@@ -814,49 +895,72 @@ export function ParallelAgentHub({
 
           {mediaTab === 'image' && (
             collectedMediaPack.images.length === 0 ? (
-              <p className="text-xs text-slate-500">No open images returned for this query.</p>
+              <p className="text-xs text-slate-500">No open image metadata returned for this query.</p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {collectedMediaPack.images.map((item) => (
-                  <article
-                    key={item.id}
-                    className="rounded-lg border border-slate-200 bg-white overflow-hidden flex flex-col"
-                  >
-                    <div className="h-32 bg-slate-100 flex items-center justify-center overflow-hidden">
-                      <img
-                        src={`/api/media/image-proxy?url=${encodeURIComponent(item.thumbnailUrl || item.url)}`}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <div className="p-3 space-y-1 text-xs flex-1 flex flex-col justify-between">
-                      <p className="font-semibold text-slate-900 line-clamp-1">{item.title}</p>
-                      <p className="text-[11px] text-slate-500 truncate">
-                        {item.source === 'openverse'
-                          ? 'Openverse'
-                          : item.source === 'wikimedia-commons'
-                            ? 'Wikimedia'
-                            : 'Internet Archive'}{' '}
-                        · {item.license} · {item.width ?? '?'}×{item.height ?? '?'}
-                      </p>
-                      {item.pageUrl && (
-                        <a
-                          href={item.pageUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline"
-                        >
-                          Source <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                  </article>
-                ))}
+                {collectedMediaPack.images.map((item) => {
+                  const licText =
+                    item.license ??
+                    (item.fieldStates?.license === 'unknown' ? 'License unknown' : 'License missing');
+                  const mimeText =
+                    item.mimeType ??
+                    (item.fieldStates?.mimeType === 'unknown' ? 'MIME unknown' : 'MIME missing');
+                  return (
+                    <article
+                      key={item.id}
+                      className="rounded-lg border border-slate-200 bg-white overflow-hidden flex flex-col"
+                    >
+                      <div className="h-32 bg-slate-100 flex items-center justify-center overflow-hidden">
+                        <img
+                          src={`/api/media/image-proxy?url=${encodeURIComponent(item.thumbnailUrl || item.url)}`}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          onError={(e) => {
+                            e.currentTarget.style.display = 'none';
+                          }}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <div className="p-3 space-y-1 text-xs flex-1 flex flex-col justify-between">
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-slate-900 line-clamp-1">{item.title}</p>
+                          <p className="text-[11px] text-slate-600 truncate">
+                            {item.source === 'openverse'
+                              ? 'Openverse'
+                              : item.source === 'wikimedia-commons'
+                                ? 'Wikimedia'
+                                : 'Internet Archive'}{' '}
+                            · {licText}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-500 truncate">
+                            {mimeText} · {item.width ?? '?'}×{item.height ?? '?'} · {formatBytes(item.sizeBytes)}
+                          </p>
+                          {item.attribution && (
+                            <p className="text-[10px] text-slate-500 truncate" title={item.attribution}>
+                              Attr: {item.attribution}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1 text-[10px] text-slate-500">
+                          <span className="truncate">
+                            {item.metadataStatus === 'partial' ? 'Partial metadata' : 'Metadata verified'}
+                          </span>
+                          {(item.sourceUrl || item.pageUrl) && (
+                            <a
+                              href={item.sourceUrl || item.pageUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline shrink-0"
+                            >
+                              Source <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             )
           )}
@@ -864,47 +968,60 @@ export function ParallelAgentHub({
           {(mediaTab === 'audio' || mediaTab === 'video') && (
             activeMediaList.length === 0 ? (
               <p className="text-xs text-slate-500">
-                No open {mediaTab} items found for this query. Try broader keywords (e.g. rain, birds, traffic, ocean).
+                No verified open {mediaTab} files found for this query. Try broader keywords (e.g. rain, birds, traffic, ocean).
               </p>
             ) : (
               <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
-                {activeMediaList.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-slate-900 truncate">{item.title}</p>
-                      <p className="text-[11px] text-slate-500">
-                        {item.source === 'openverse'
-                          ? 'Openverse (CC)'
-                          : item.source === 'wikimedia-commons'
-                            ? 'Wikimedia Commons'
-                            : 'Internet Archive'}{' '}
-                        · {item.license} · {item.mimeType}
-                        {item.durationSec ? ` · ${item.durationSec}s` : ''}
-                      </p>
+                {activeMediaList.map((item) => {
+                  const licText =
+                    item.license ??
+                    (item.fieldStates?.license === 'unknown' ? 'License unknown' : 'License missing');
+                  const mimeText =
+                    item.mimeType ??
+                    (item.fieldStates?.mimeType === 'unknown' ? 'MIME unknown' : 'MIME missing');
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-semibold text-slate-900 truncate">{item.title}</p>
+                        <p className="text-[11px] text-slate-600">
+                          {item.source === 'openverse'
+                            ? 'Openverse (CC)'
+                            : item.source === 'wikimedia-commons'
+                              ? 'Wikimedia Commons'
+                              : 'Internet Archive'}{' '}
+                          · {licText} · <span className="font-mono">{mimeText}</span>
+                          {item.durationSec ? ` · ${item.durationSec}s` : ''} · {formatBytes(item.sizeBytes)}
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          {item.attribution ? `${item.attribution} · ` : ''}
+                          {item.metadataStatus === 'partial' ? 'Partial metadata' : 'Metadata verified'} · Retrieved{' '}
+                          {new Date(item.retrievedAt || item.fetchedAt).toLocaleTimeString()} · Not downloaded
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={item.sourceUrl || item.pageUrl || item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          Source <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          File URL
+                        </a>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <a
-                        href={item.pageUrl || item.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        Open <ExternalLink className="h-3 w-3" />
-                      </a>
-                      <a
-                        href={item.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
-                      >
-                        Media URL
-                      </a>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )
           )}
@@ -913,23 +1030,64 @@ export function ParallelAgentHub({
             collectedMediaPack.hfDatasets.length === 0 ? (
               <p className="text-xs text-slate-500">No Hugging Face datasets returned.</p>
             ) : (
-              <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
-                {collectedMediaPack.hfDatasets.map((ds) => (
-                  <div key={ds.id} className="p-3 flex items-center justify-between gap-2 text-xs">
-                    <a
-                      href={`https://huggingface.co/datasets/${ds.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 break-all"
-                    >
-                      {ds.id}
-                      <ExternalLink className="h-3 w-3 shrink-0" />
-                    </a>
-                    <span className="font-mono text-[11px] text-slate-600 tabular-nums shrink-0">
-                      {ds.downloads.toLocaleString()} dl · {ds.likes} likes
-                    </span>
-                  </div>
-                ))}
+              <div className="space-y-2">
+                {hfInspectError && (
+                  <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5">
+                    {hfInspectError}
+                  </p>
+                )}
+                <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
+                  {collectedMediaPack.hfDatasets.map((ds) => {
+                    const detail = hfDetailsMap[ds.id];
+                    const isOpen = openHfDetailId === ds.id;
+                    const licText =
+                      ds.license ??
+                      (ds.licenseStatus === 'unknown' ? 'License unknown' : 'License missing');
+                    return (
+                      <div key={ds.id} className="p-3 space-y-2 text-xs">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <a
+                              href={ds.sourceUrl || `https://huggingface.co/datasets/${ds.id}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 break-all"
+                            >
+                              {ds.id}
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                            <p className="text-[11px] text-slate-500">
+                              {licText}
+                              {ds.languages?.length ? ` · Lang: ${ds.languages.slice(0, 3).join(', ')}` : ''}
+                              {ds.modalities?.length ? ` · ${ds.modalities.slice(0, 2).join(', ')}` : ''}
+                              {ds.gated ? ' · Gated' : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                              {ds.downloads.toLocaleString()} dl · {ds.likes} likes
+                            </span>
+                            <button
+                              type="button"
+                              disabled={hfLoadingId === ds.id}
+                              onClick={() => void handleInspectHfDataset(ds.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {hfLoadingId === ds.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                              {isOpen && detail ? 'Hide Metadata' : 'Inspect Metadata'}
+                            </button>
+                          </div>
+                        </div>
+                        {isOpen && detail && (
+                          <HfDatasetInspector
+                            detail={detail}
+                            onClose={() => setOpenHfDetailId(null)}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )
           )}
